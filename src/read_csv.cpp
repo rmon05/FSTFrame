@@ -62,40 +62,54 @@ bool parse_number(std::string_view text, T& value) {
     return true;
 }
 
-template <typename T>
-std::vector<std::optional<T>> numeric_column(const DataFrame::StringColumn& strings) {
-    std::vector<std::optional<T>> result;
-    result.reserve(strings.size());
-    for (const auto& cell : strings) {
-        if (!cell) {
-            result.emplace_back(std::nullopt);
-        } else {
-            T value{};
-            if (!parse_number(*cell, value)) {
-                throw std::logic_error("Inferred numeric column contains a nonnumeric value");
-            }
-            result.emplace_back(value);
-        }
-    }
-    return result;
-}
-
 DataFrame::Column infer_column(DataFrame::StringColumn strings) {
-    bool has_value = false;
-    bool is_integer = true;
-    for (const auto& cell : strings) {
-        if (!cell) continue;
-        has_value = true;
-        std::int64_t integer{};
-        if (is_integer && parse_number(*cell, integer)) continue;
-        is_integer = false;
+    bool is_float = false;
+    DataFrame::IntColumn integers;
+    DataFrame::FloatColumn floats;
+    for (std::size_t index = 0; index < strings.size(); ++index) {
+        const auto& cell = strings[index];
+        if (!cell) {
+            if (is_float) floats.emplace_back(std::nullopt);
+            else if (!integers.empty()) integers.emplace_back(std::nullopt);
+            continue;
+        }
+        if (!is_float) {
+            std::int64_t integer{};
+            if (parse_number(*cell, integer)) {
+                if (integers.empty()) {
+                    integers.reserve(strings.size());
+                    integers.resize(index, std::nullopt);
+                }
+                integers.emplace_back(integer);
+                continue;
+            }
+        }
         double floating{};
         if (!parse_number(*cell, floating)) return strings;
+        if (!is_float) {
+            floats.reserve(strings.size());
+            if (integers.empty()) {
+                floats.resize(index, std::nullopt);
+            } else {
+                for (std::size_t prior = 0; prior < integers.size(); ++prior) {
+                    if (!strings[prior]) {
+                        floats.emplace_back(std::nullopt);
+                        continue;
+                    }
+                    double previous{};
+                    if (!parse_number(*strings[prior], previous)) {
+                        throw std::logic_error("Inferred numeric column contains a nonnumeric value");
+                    }
+                    floats.emplace_back(previous);
+                }
+            }
+            is_float = true;
+        }
+        floats.emplace_back(floating);
     }
-    // Empty/all-null columns have no evidence of a numeric type.
-    if (!has_value) return strings;
-    if (is_integer) return numeric_column<std::int64_t>(strings);
-    return numeric_column<double>(strings);
+    if (is_float) return floats;
+    if (integers.empty()) return strings;
+    return integers;
 }
 
 // Read logical records, allowing line endings inside quoted fields.

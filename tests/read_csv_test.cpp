@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -133,6 +134,14 @@ TEST_F(ReadCsvTest, PromotesEntireColumnToFloat) {
     const auto frame = parse("value\n1\n2.5\n\n-3\n4.25\n");
     const auto& values = std::get<DataFrame::FloatColumn>(frame.column(0));
     EXPECT_EQ(values, (DataFrame::FloatColumn{1.0, 2.5, std::nullopt, -3.0, 4.25}));
+}
+
+TEST_F(ReadCsvTest, PreservesNullsAndSignedZeroBeforeFloatPromotion) {
+    const auto frame = parse("value\n\n9007199254740993\n-0\n2.5\n-4\n");
+    const auto& values = std::get<DataFrame::FloatColumn>(frame.column(0));
+    EXPECT_EQ(values, (DataFrame::FloatColumn{
+        std::nullopt, 9007199254740992.0, -0.0, 2.5, -4.0}));
+    EXPECT_TRUE(std::signbit(*values[2]));
 }
 
 TEST_F(ReadCsvTest, InfersFloatEvenWhenFirstValueIsFloat) {

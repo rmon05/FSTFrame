@@ -3,6 +3,8 @@
 #include <fstream>
 #include <charconv>
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -11,6 +13,34 @@
 
 namespace {
 
+bool is_decimal_float(std::string_view text) {
+    std::size_t pos = 0;
+    if (pos < text.size() && text[pos] == '-') ++pos;
+
+    bool has_digit = false;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        has_digit = true;
+        ++pos;
+    }
+    if (pos < text.size() && text[pos] == '.') {
+        ++pos;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            has_digit = true;
+            ++pos;
+        }
+    }
+    if (!has_digit) return false;
+
+    if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+        ++pos;
+        if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) ++pos;
+        const auto exponent_start = pos;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
+        if (pos == exponent_start) return false;
+    }
+    return pos == text.size();
+}
+
 template <typename T>
 bool parse_number(std::string_view text, T& value) {
     // from_chars accepts a leading minus, but a leading plus needs handling.
@@ -18,46 +48,68 @@ bool parse_number(std::string_view text, T& value) {
         text.remove_prefix(1);
         if (text.empty() || text.front() == '-') return false;
     }
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc{} || end != text.data() + text.size()) return false;
+    if constexpr (requires(T& parsed) { std::from_chars(text.data(), text.data() + text.size(), parsed); }) {
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size()) return false;
+    } else {
+        if (!is_decimal_float(text)) return false;
+        std::istringstream input{std::string(text)};
+        input.imbue(std::locale::classic());
+        input >> std::noskipws >> value;
+        if (!input || input.peek() != std::char_traits<char>::eof()) return false;
+    }
     if constexpr (std::is_floating_point_v<T>) return std::isfinite(value);
     return true;
 }
 
-template <typename T>
-std::vector<std::optional<T>> numeric_column(const DataFrame::StringColumn& strings) {
-    std::vector<std::optional<T>> result;
-    result.reserve(strings.size());
-    for (const auto& cell : strings) {
-        if (!cell) {
-            result.emplace_back(std::nullopt);
-        } else {
-            T value{};
-            if (!parse_number(*cell, value)) {
-                throw std::logic_error("Inferred numeric column contains a nonnumeric value");
-            }
-            result.emplace_back(value);
-        }
-    }
-    return result;
-}
-
 DataFrame::Column infer_column(DataFrame::StringColumn strings) {
-    bool has_value = false;
-    bool is_integer = true;
-    for (const auto& cell : strings) {
-        if (!cell) continue;
-        has_value = true;
-        std::int64_t integer{};
-        if (is_integer && parse_number(*cell, integer)) continue;
-        is_integer = false;
+    bool is_float = false;
+    DataFrame::IntColumn integers;
+    DataFrame::FloatColumn floats;
+    for (std::size_t index = 0; index < strings.size(); ++index) {
+        const auto& cell = strings[index];
+        if (!cell) {
+            if (is_float) floats.emplace_back(std::nullopt);
+            else if (!integers.empty()) integers.emplace_back(std::nullopt);
+            continue;
+        }
+        if (!is_float) {
+            std::int64_t integer{};
+            if (parse_number(*cell, integer)) {
+                if (integers.empty()) {
+                    integers.reserve(strings.size());
+                    integers.resize(index, std::nullopt);
+                }
+                integers.emplace_back(integer);
+                continue;
+            }
+        }
         double floating{};
         if (!parse_number(*cell, floating)) return strings;
+        if (!is_float) {
+            floats.reserve(strings.size());
+            if (integers.empty()) {
+                floats.resize(index, std::nullopt);
+            } else {
+                for (std::size_t prior = 0; prior < integers.size(); ++prior) {
+                    if (!strings[prior]) {
+                        floats.emplace_back(std::nullopt);
+                        continue;
+                    }
+                    double previous{};
+                    if (!parse_number(*strings[prior], previous)) {
+                        throw std::logic_error("Inferred numeric column contains a nonnumeric value");
+                    }
+                    floats.emplace_back(previous);
+                }
+            }
+            is_float = true;
+        }
+        floats.emplace_back(floating);
     }
-    // Empty/all-null columns have no evidence of a numeric type.
-    if (!has_value) return strings;
-    if (is_integer) return numeric_column<std::int64_t>(strings);
-    return numeric_column<double>(strings);
+    if (is_float) return floats;
+    if (integers.empty()) return strings;
+    return integers;
 }
 
 // Read logical records, allowing line endings inside quoted fields.

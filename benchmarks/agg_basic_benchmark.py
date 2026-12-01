@@ -9,7 +9,11 @@ from bisect import bisect_left, bisect_right
 
 # TEMPORARY import
 import sys
-sys.path.append(r"E:\se390\FSTFrame\python")
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(PROJECT_ROOT / "python"))
+
 import fstframe
 
 CSV_PATH = "test1.csv"

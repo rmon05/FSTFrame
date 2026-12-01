@@ -20,7 +20,7 @@ CSV_PATH = "test1.csv"
 REPEATS = 1
 TIMESTAMP_MAX = 1000000000
 NUM_RECORDS = 1000000
-NUM_QUERIES = 100
+NUM_QUERIES = 1
 NUM_QUERY_CATEGORIES = 3
 
 # read CSV into fstframe
@@ -253,9 +253,9 @@ def main():
     random.shuffle(queries)
 
     # run tests
-    sqrt_decomp(queries)
-    query_pandas(queries)
-    query_polars(queries)
+    # sqrt_decomp(queries)
+    # query_pandas(queries)
+    # query_polars(queries)
     query_fstframe(queries)
 
 if __name__ == "__main__":

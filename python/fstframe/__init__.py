@@ -7,7 +7,7 @@ if os.name == "nt":
         os.add_dll_directory(r"C:\MinGW\bin"),
     ]
 
-from ._fstframe import DataFrame, read_csv
+from ._fstframe import DataFrame, read_csv, col
 
-__all__ = ["DataFrame", "read_csv"]
+__all__ = ["DataFrame", "read_csv", "col"]
 

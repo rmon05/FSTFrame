@@ -2,9 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 
@@ -189,6 +191,23 @@ TEST_F(FilterTest, CopiesMatchingRowsAcrossEveryColumnInInputOrder) {
     EXPECT_EQ(original.row_count(), 4);
     EXPECT_EQ(pending.row_count(), 4);
     EXPECT_EQ(filtered.row_count(), 3);
+}
+
+TEST_F(FilterTest, CombinesExpressionsWithoutDuplicatingRows) {
+    const auto original = parse("id,team,points\n1,A,30\n2,A,\n3,B,30\n4,B,10\n5,B,\n");
+    const FilterExpression high_score({"points", CompareOp::GreaterEqual, std::int64_t{25}});
+    const FilterExpression team_a({"team", CompareOp::Equal, std::string{"A"}});
+    const auto projected = original.select({"points", "team", "id"});
+
+    EXPECT_EQ(projected.filter(high_score | team_a).execute().column(2),
+              (DataFrame::Column{DataFrame::IntColumn{1, 2, 3}}));
+    EXPECT_EQ(projected.filter(high_score & ~team_a).execute().column(2),
+              (DataFrame::Column{DataFrame::IntColumn{3}}));
+    EXPECT_EQ(projected.filter(~(high_score | team_a)).execute().column(2),
+              (DataFrame::Column{DataFrame::IntColumn{4}}));
+
+    // Validate both branches when the query is queued, even if one could short-circuit.
+    EXPECT_THROW(projected.select({"points"}).filter(high_score | team_a), std::invalid_argument);
 }
 
 TEST_F(FilterTest, RejectsIncompatibleTypesImmediately) {
@@ -734,6 +753,223 @@ TEST_F(FilterTest, AverageAvoidsOverflowWhenTheMeanIsRepresentable) {
         .aggregate("value", AggregateFn::Avg).execute();
     const double expected = static_cast<double>(std::numeric_limits<std::int64_t>::max());
     EXPECT_DOUBLE_EQ(std::get<DataFrame::FloatColumn>(large_integers.column(0))[0].value(), expected);
+}
+
+class OptimizerTest : public FilterTest {};
+
+TEST_F(OptimizerTest, FusesFiltersAndDropsSelectionBeforeAggregation) {
+    const auto pending = frame.filter({"id", CompareOp::Greater, std::int64_t{0}})
+        .filter({"score", CompareOp::Greater, 0.0})
+        .select({"score"}).aggregate("score", AggregateFn::Max);
+    EXPECT_EQ(pending.explain(false),
+              "SOURCE\nFILTER\nFILTER\nSELECT [score]\nAGGREGATE max_score -> max_score\n");
+    EXPECT_EQ(pending.explain(), "SOURCE\nFILTER\nAGGREGATE max_score -> max_score\n");
+    EXPECT_EQ(pending.execute().column(0), (DataFrame::Column{DataFrame::FloatColumn{1.5}}));
+    EXPECT_EQ(pending.execute().explain(), "SOURCE\n");
+}
+
+TEST_F(OptimizerTest, MovesLimitsBeforeSelectionsAndCombinesRepeatedOperations) {
+    const auto pending = frame.select({"name", "id"}).limit(2)
+        .select({"id"}).limit(1).limit(3);
+    EXPECT_EQ(pending.explain(), "SOURCE\nLIMIT 1\nSELECT [id]\n");
+    EXPECT_EQ(pending.execute().column(0), (DataFrame::Column{DataFrame::IntColumn{1}}));
+    const auto empty_columns = frame.select({"name"}).limit(2).select({}).limit(1);
+    EXPECT_EQ(empty_columns.explain(), "SOURCE\nLIMIT 1\nSELECT []\n");
+    EXPECT_EQ(empty_columns.execute().row_count(), 1);
+    EXPECT_TRUE(empty_columns.execute().column_names().empty());
+}
+
+TEST_F(OptimizerTest, KeepsFiltersOnTheirOriginalSideOfLimitsAndAggregates) {
+    const Predicate second{"id", CompareOp::Greater, std::int64_t{1}};
+    const auto limit_first = frame.select({"id"}).limit(1).filter(second);
+    EXPECT_EQ(limit_first.explain(), "SOURCE\nLIMIT 1\nSELECT [id]\nFILTER\n");
+    EXPECT_EQ(limit_first.execute().row_count(), 0);
+    EXPECT_EQ(frame.filter(second).limit(1).execute().row_count(), 1);
+
+    const auto aggregated = frame.aggregate("id", AggregateFn::Sum, "id").filter(second);
+    EXPECT_EQ(aggregated.explain(), "SOURCE\nAGGREGATE sum_id -> id\nFILTER\n");
+    EXPECT_EQ(aggregated.execute().column(0), (DataFrame::Column{DataFrame::IntColumn{3}}));
+    EXPECT_EQ(frame.limit(0).aggregate("id", AggregateFn::Count).execute().row_count(), 1);
+    EXPECT_EQ(frame.aggregate("id", AggregateFn::Count).limit(0).execute().row_count(), 0);
+}
+
+TEST_F(OptimizerTest, BranchesKeepTheirOriginalPlansAfterOptimization) {
+    const auto shared = frame.select({"name", "id"}).limit(2);
+    const auto ids = shared.select({"id"}).limit(1);
+    const auto names = shared.select({"name"}).limit(0);
+    const auto original = shared.explain(false);
+    EXPECT_EQ(ids.explain(), "SOURCE\nLIMIT 1\nSELECT [id]\n");
+    EXPECT_EQ(names.explain(), "SOURCE\nLIMIT 0\nSELECT [name]\n");
+    EXPECT_EQ(ids.execute().column(0), (DataFrame::Column{DataFrame::IntColumn{1}}));
+    EXPECT_EQ(names.execute().row_count(), 0);
+    EXPECT_EQ(shared.execute().row_count(), 2);
+    EXPECT_EQ(shared.explain(false), original);
+    EXPECT_THROW(ids.select({"name"}), std::invalid_argument);
+    EXPECT_THROW(names.filter({"id", CompareOp::Equal, std::int64_t{1}}), std::invalid_argument);
+}
+
+TEST_F(OptimizerTest, DoesNotEliminateAggregateErrorsBeforeZeroLimit) {
+    const auto pending = parse("id\n9223372036854775807\n1\n")
+        .select({"id"}).aggregate("id", AggregateFn::Sum).limit(0);
+    EXPECT_THROW(pending.execute(), std::overflow_error);
+}
+
+TEST_F(OptimizerTest, SchedulesSelectionBeforeFilterWhenItsColumnsRemainAvailable) {
+    const auto pending = frame.filter({"id", CompareOp::Greater, std::int64_t{1}})
+        .select({"name", "id"});
+    EXPECT_EQ(pending.explain(false), "SOURCE\nFILTER\nSELECT [name, id]\n");
+    EXPECT_EQ(pending.explain(), "SOURCE\nSELECT [name, id]\nFILTER\n");
+    const auto result = pending.execute();
+    EXPECT_EQ(result.column_names(), (std::vector<std::string>{"name", "id"}));
+    EXPECT_EQ(result.column(0), (DataFrame::Column{DataFrame::StringColumn{"Bob"}}));
+    EXPECT_EQ(result.column(1), (DataFrame::Column{DataFrame::IntColumn{2}}));
+    EXPECT_EQ(pending.explain(false), "SOURCE\nFILTER\nSELECT [name, id]\n");
+}
+
+TEST_F(OptimizerTest, KeepsFilterBeforeSelectionThatDropsARequiredColumn) {
+    const auto pending = frame.filter({"score", CompareOp::Greater, 0.0}).select({"name"});
+    EXPECT_EQ(pending.explain(), "SOURCE\nFILTER\nSELECT [name]\n");
+    EXPECT_EQ(pending.execute().column(0), (DataFrame::Column{DataFrame::StringColumn{"Alice"}}));
+    const auto no_columns = frame.filter({"score", CompareOp::Greater, 0.0}).select({});
+    EXPECT_EQ(no_columns.explain(), "SOURCE\nFILTER\nSELECT []\n");
+    EXPECT_EQ(no_columns.execute().row_count(), 1);
+}
+
+TEST_F(OptimizerTest, TracksColumnsInEveryNestedExpressionBranch) {
+    const auto input = parse("id,name,score\n1,Alice,1.5\n2,Bob,\n3,Carol,3.5\n4,Dan,-2.5\n");
+    const FilterExpression second_or_later(Predicate{"id", CompareOp::Greater, std::int64_t{1}});
+    const FilterExpression negative(Predicate{"score", CompareOp::Less, 0.0});
+    const FilterExpression alice(Predicate{"name", CompareOp::Equal, std::string{"Alice"}});
+    const auto pending = input.filter((second_or_later & ~negative) | alice).select({"id"});
+    EXPECT_EQ(pending.explain(), "SOURCE\nFILTER\nSELECT [id]\n");
+    EXPECT_EQ(pending.execute().column(0), (DataFrame::Column{DataFrame::IntColumn{1, 3}}));
+
+    const auto retained = input.filter((second_or_later & ~negative) | alice)
+        .select({"score", "name", "id"});
+    EXPECT_EQ(retained.explain(), "SOURCE\nSELECT [score, name, id]\nFILTER\n");
+    EXPECT_EQ(retained.execute().column(2), pending.execute().column(0));
+}
+
+TEST_F(OptimizerTest, RespectsDependenciesAcrossInterveningOperations) {
+    const auto pending = frame.filter({"id", CompareOp::Greater, std::int64_t{0}})
+        .select({"name", "id"}).limit(1)
+        .filter({"id", CompareOp::Greater, std::int64_t{1}}).select({"name"});
+    EXPECT_EQ(pending.explain(), "SOURCE\nSELECT [name, id]\nFILTER\nLIMIT 1\nFILTER\nSELECT [name]\n");
+    EXPECT_EQ(pending.execute().row_count(), 0);
+    EXPECT_EQ(pending.execute().column_names(), (std::vector<std::string>{"name"}));
+}
+
+TEST_F(OptimizerTest, PreservesSelectionOrderAndFinalColumnOrder) {
+    const auto pending = frame.filter({"id", CompareOp::Greater, std::int64_t{0}})
+        .select({"id", "name", "score"})
+        .filter({"name", CompareOp::Equal, std::string{"Alice"}}).select({"name", "id"});
+    EXPECT_EQ(pending.explain(), "SOURCE\nSELECT [name, id]\nFILTER\n");
+    const auto result = pending.execute();
+    EXPECT_EQ(result.column_names(), (std::vector<std::string>{"name", "id"}));
+    EXPECT_EQ(result.column(0), (DataFrame::Column{DataFrame::StringColumn{"Alice"}}));
+    EXPECT_EQ(result.column(1), (DataFrame::Column{DataFrame::IntColumn{1}}));
+}
+
+TEST_F(OptimizerTest, KeepsReusedAggregateNamesAndTypesBehindTheirProducer) {
+    const auto pending = frame.filter({"id", CompareOp::Greater, std::int64_t{0}})
+        .aggregate("id", AggregateFn::Avg, "name")
+        .filter({"name", CompareOp::Greater, 1.0}).select({"name"});
+    EXPECT_EQ(pending.explain(),
+              "SOURCE\nFILTER\nAGGREGATE avg_id -> name\nSELECT [name]\nFILTER\n");
+    EXPECT_EQ(pending.execute().column(0), (DataFrame::Column{DataFrame::FloatColumn{1.5}}));
+}
+
+TEST_F(OptimizerTest, PipelineKeepsRowIndicesAcrossFiltersAndLimits) {
+    const auto input = parse("id,name,score\n1,A,1.0\n2,B,\n3,C,3.0\n4,D,4.0\n5,E,5.0\n");
+    const auto pending = input.select({"score", "id"})
+        .filter({"id", CompareOp::GreaterEqual, std::int64_t{2}}).limit(3)
+        .filter({"score", CompareOp::Greater, 0.0}).limit(1).select({"id", "score"});
+    const auto result = pending.execute();
+    EXPECT_EQ(result.column_names(), (std::vector<std::string>{"id", "score"}));
+    EXPECT_EQ(result.column(0), (DataFrame::Column{DataFrame::IntColumn{3}}));
+    EXPECT_EQ(result.column(1), (DataFrame::Column{DataFrame::FloatColumn{3.0}}));
+    EXPECT_EQ(input.row_count(), 5);
+    EXPECT_EQ(pending.execute().column(0), result.column(0));
+}
+
+TEST_F(OptimizerTest, SparseGraphKeepsEarlierReadersAheadOfDroppedColumns) {
+    const auto pending = frame.filter({"score", CompareOp::Greater, 0.0})
+        .select({"score", "id"}).limit(2)
+        .filter({"id", CompareOp::Greater, std::int64_t{0}}).select({"id"});
+    EXPECT_EQ(pending.explain(),
+              "SOURCE\nSELECT [score, id]\nFILTER\nLIMIT 2\nSELECT [id]\nFILTER\n");
+    EXPECT_EQ(pending.execute().column(0), (DataFrame::Column{DataFrame::IntColumn{1}}));
+}
+
+TEST_F(OptimizerTest, PipelineLimitBeforeFilterRestrictsTheInputPrefix) {
+    const auto input = parse("id,score\n1,1.0\n2,\n3,3.0\n4,4.0\n");
+    const auto result = input.limit(3).filter({"id", CompareOp::GreaterEqual, std::int64_t{2}})
+        .select({"score", "id"}).limit(1).filter({"score", CompareOp::Greater, 0.0}).execute();
+    EXPECT_EQ(result.row_count(), 0);
+    EXPECT_EQ(result.column_names(), (std::vector<std::string>{"score", "id"}));
+    EXPECT_TRUE(std::get<DataFrame::FloatColumn>(result.column(0)).empty());
+    EXPECT_TRUE(std::get<DataFrame::IntColumn>(result.column(1)).empty());
+}
+
+TEST_F(OptimizerTest, SelectionAndLimitsPreserveTypesAndStorageIsolation) {
+    for (const auto count : {std::size_t{1}, frame.row_count(), std::numeric_limits<std::size_t>::max()}) {
+        const auto result = frame.select({"score"}).limit(count).execute();
+        EXPECT_EQ(result.row_count(), std::min(count, frame.row_count()));
+        EXPECT_EQ(result.column_names(), (std::vector<std::string>{"score"}));
+        EXPECT_EQ(result.column(0), frame.limit(count).select({"score"}).execute().column(0));
+        EXPECT_NE(&result.column(0), &frame.column(2));
+    }
+}
+
+TEST_F(OptimizerTest, RewritesMatchExecutingEveryOperationSeparately) {
+    const auto input = parse("id,name,score\n1,Alice,1.5\n2,Bob,\n3,Carol,3.5\n4,Dan,-2.5\n");
+    using Operation = std::function<DataFrame(const DataFrame&)>;
+    const std::vector<Operation> operations{
+        [](const auto& df) { return df.filter({"id", CompareOp::Greater, std::int64_t{1}}); },
+        [](const auto& df) { return df.filter({"score", CompareOp::Greater, 0.0}); },
+        [](const auto& df) {
+            return df.filter(~FilterExpression(Predicate{"score", CompareOp::Less, 0.0})
+                | FilterExpression(Predicate{"id", CompareOp::Equal, std::int64_t{2}}));
+        },
+        [](const auto& df) { return df.select({"name", "id"}); },
+        [](const auto& df) { return df.select({"id", "name"}); },
+        [](const auto& df) { return df.select({"score", "id"}); },
+        [](const auto& df) { return df.select({"id"}); },
+        [](const auto& df) { return df.select({}); },
+        [](const auto& df) { return df.limit(0); },
+        [](const auto& df) { return df.limit(1); },
+        [](const auto& df) { return df.limit(3); },
+        [](const auto& df) { return df.aggregate("id", AggregateFn::Count, "id"); },
+        [](const auto& df) { return df.aggregate("id", AggregateFn::Sum, "id"); },
+        [](const auto& df) { return df.aggregate("score", AggregateFn::Avg, "id"); },
+        [](const auto& df) { return df.aggregate("id", AggregateFn::Avg, "name"); },
+        [](const auto& df) { return df.filter({"name", CompareOp::Equal, std::string{"Alice"}}); },
+    };
+    // Catch only construction errors; execution errors must still fail the test.
+    const auto append = [](const Operation& op, const DataFrame& df) -> std::optional<DataFrame> {
+        try { return op(df); }
+        catch (const std::invalid_argument&) { return std::nullopt; }
+    };
+    const auto check = [&](const auto& self, const DataFrame& pending,
+                           const DataFrame& eager, int depth) -> void {
+        if (depth == 0) return;
+        for (std::size_t i = 0; i < operations.size(); ++i) {
+            SCOPED_TRACE("operation=" + std::to_string(i) + "\n" + pending.explain(false));
+            const auto next = append(operations[i], pending);
+            const auto next_eager = append(operations[i], eager);
+            ASSERT_EQ(next.has_value(), next_eager.has_value());
+            if (!next) continue;
+            const auto actual = next->execute();
+            const auto expected = next_eager->execute();
+            ASSERT_EQ(actual.column_names(), expected.column_names());
+            ASSERT_EQ(actual.row_count(), expected.row_count());
+            for (std::size_t column = 0; column < actual.column_names().size(); ++column) {
+                ASSERT_EQ(actual.column(column), expected.column(column));
+            }
+            self(self, *next, expected, depth - 1);
+        }
+    };
+    check(check, input, input, 4);
 }
 
 } // namespace

@@ -1,12 +1,17 @@
 #include "dataframe.h"
+#include <functional>
 
 #include <algorithm>
 #include <cmath>
 #include <compare>
 #include <limits>
 #include <iterator>
+#include <queue>
+#include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -190,9 +195,13 @@ DataFrame::Column aggregate_average(const std::vector<std::optional<Cell>>& colu
 } // namespace
 
 DataFrame DataFrame::filter(const Predicate& predicate) const {
-    validate_predicate(predicate);
+    return filter(FilterExpression(predicate));
+}
+
+DataFrame DataFrame::filter(const FilterExpression& expression) const {
+    validate_expression(expression);
     DataFrame result = *this;
-    result.queries_.push_back(FilterQuery{predicate});
+    result.plan_ = std::make_shared<const QueryNode>(FilterQuery{expression}, plan_);
     return result;
 }
 
@@ -209,7 +218,7 @@ DataFrame DataFrame::select(const std::vector<std::string>& columns) const {
     }
     DataFrame result = *this;
     result.selected_column_info_ = std::move(column_info);
-    result.queries_.push_back(SelectQuery{columns});
+    result.plan_ = std::make_shared<const QueryNode>(SelectQuery{columns}, plan_);
     return result;
 }
 
@@ -240,7 +249,8 @@ DataFrame DataFrame::aggregate(const std::string& column, AggregateFn function,
     if (function == AggregateFn::Avg) result_info.type = ColumnInfo::Type::Float64;
     DataFrame result = *this;
     result.selected_column_info_ = {result_info};
-    result.queries_.push_back(AggregateQuery{column, function, aggregate_column_name});
+    result.plan_ = std::make_shared<const QueryNode>(
+        AggregateQuery{column, function, aggregate_column_name}, plan_);
     return result;
 }
 
@@ -257,79 +267,299 @@ std::string DataFrame::get_default_name(const std::string& column, AggregateFn f
 
 DataFrame DataFrame::limit(std::size_t count) const {
     DataFrame result = *this;
-    result.queries_.push_back(LimitQuery{count});
+    result.plan_ = std::make_shared<const QueryNode>(LimitQuery{count}, plan_);
     return result;
 }
 
 DataFrame DataFrame::execute() const {
     DataFrame result = *this;
-    result.queries_.clear();
+    result.plan_.reset();
     result.reset_selected_columns();
 
-    for (const auto& query : queries_) {
-        result.data_ = std::visit([&](const auto& operation) {
-            return result.execute_query(operation);
-        }, query);
+    const auto queries = query_plan(true);
+    for (std::size_t begin = 0; begin < queries.size();) {
+        if (const auto* aggregate = std::get_if<AggregateQuery>(&queries[begin])) {
+            result.data_ = result.execute_query(*aggregate);
+            ++begin;
+        } else {
+            auto end = begin;
+            while (end < queries.size() && !std::holds_alternative<AggregateQuery>(queries[end])) ++end;
+            const auto* next_aggregate = end < queries.size() ? std::get_if<AggregateQuery>(&queries[end]) : nullptr;
+            result.data_ = result.execute_pipeline(
+                std::span<const Query>(queries).subspan(begin, end - begin), next_aggregate);
+            begin = end;
+        }
         result.reset_selected_columns();
     }
 
     return result;
 }
 
-std::shared_ptr<const DataFrame::Storage> DataFrame::execute_query(const SelectQuery& query) const {
-    auto output_storage = create_storage(query.columns);
-    auto& output = *output_storage;
-    output.rows = data_->rows;
-
-    for (std::size_t column = 0; column < query.columns.size(); ++column) {
-        const auto index = get_column_index(query.columns[column]);
-        output.columns[column] = data_->columns[index];
+std::vector<DataFrame::Query> DataFrame::query_plan(bool optimized) const {
+    std::vector<Query> queries;
+    for (auto node = plan_; node; node = node->input) {
+        queries.push_back(node->operation);
     }
-    return output_storage;
+    std::reverse(queries.begin(), queries.end());
+    if (!optimized) return queries;
+
+    queries = simplify_queries(std::move(queries));
+    queries = schedule_queries(std::move(queries));
+    return simplify_queries(std::move(queries));
 }
 
-std::shared_ptr<const DataFrame::Storage> DataFrame::execute_query(const FilterQuery& query) const {
-    auto output_storage = create_storage(column_names());
-    auto& output = *output_storage;
-
-    const auto& predicate = query.predicate;
-    const auto index = get_column_index(predicate.column);
-    std::visit([&]<typename Cell, typename Value>(
-        const std::vector<std::optional<Cell>>& column, const Value& value) {
-        if (!is_comparison_valid<Cell, Value>()) {
-            throw std::invalid_argument("Incompatible predicate type for column: " + predicate.column);
+std::vector<DataFrame::Query> DataFrame::schedule_queries(std::vector<Query> queries) const {
+    if (queries.size() < 2) return queries;
+    struct DependencyNode {
+        std::vector<std::size_t> successors;
+        std::size_t remaining_dependencies = 0;
+    };
+    std::vector<DependencyNode> dag(queries.size());
+    const auto depend = [&](std::optional<std::size_t> before, std::size_t after) {
+        if (before) {
+            dag[*before].successors.push_back(after);
+            ++dag[after].remaining_dependencies;
         }
-        for (std::size_t row = 0; row < column.size(); ++row) {
-            const auto& cell = column[row];
-            // Null cells never match, including for NotEqual.
-            if (!cell || !matches(*cell, value, predicate.op)) continue;
-
-            // Append the complete matching row, preserving each column's type.
-            for (std::size_t column_index = 0; column_index < data_->columns.size(); ++column_index) {
-                std::visit([&](const auto& values) {
-                    using TypedColumn = std::decay_t<decltype(values)>;
-                    auto& destination = std::get<TypedColumn>(output.columns[column_index]);
-                    destination.push_back(values[row]);
-                }, data_->columns[column_index]);
+    };
+    std::optional<std::size_t> last_row_operation, last_selection, last_aggregate;
+    std::unordered_map<std::string, std::size_t> last_read;
+    auto available_columns = data_->names;
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        depend(last_aggregate, index);
+        if (const auto* select = std::get_if<SelectQuery>(&queries[index])) {
+            depend(last_selection, index);
+            const std::unordered_set<std::string> kept(select->columns.begin(), select->columns.end());
+            std::optional<std::size_t> last_conflict;
+            for (const auto& name : available_columns) {
+                if (kept.contains(name)) continue;
+                if (const auto read = last_read.find(name); read != last_read.end()) {
+                    if (!last_conflict || read->second > *last_conflict) last_conflict = read->second;
+                    last_read.erase(read);
+                }
             }
-            ++output.rows;
+            // The row-operation chain also orders every earlier conflicting filter.
+            depend(last_conflict, index);
+            last_selection = index;
+            available_columns = select->columns;
+        } else if (const auto* filter = std::get_if<FilterQuery>(&queries[index])) {
+            depend(last_row_operation, index);
+            last_row_operation = index;
+            const auto record_reads = [&](const auto& self, const FilterExpression& expression) -> void {
+                if (expression.kind() == FilterExpression::Kind::Comparison) {
+                    last_read[expression.predicate().column] = index;
+                } else {
+                    self(self, expression.left());
+                    if (expression.kind() != FilterExpression::Kind::Not) self(self, expression.right());
+                }
+            };
+            record_reads(record_reads, filter->expression);
+        } else if (std::holds_alternative<LimitQuery>(queries[index])) {
+            depend(last_row_operation, index);
+            last_row_operation = index;
+        } else {
+            depend(last_row_operation, index);
+            depend(last_selection, index);
+            last_aggregate = index;
+            last_row_operation.reset();
+            last_selection.reset();
+            last_read.clear();
+            available_columns = {std::get<AggregateQuery>(queries[index]).output_name};
         }
-    }, data_->columns[index], predicate.value);
-    return output_storage;
+    }
+
+    // shortcut: static priorities; use measured costs/selectivity when choosing competing plans.
+    const auto priority = [&](std::size_t index) -> std::tuple<int, std::size_t, std::size_t> {
+        if (const auto* limit = std::get_if<LimitQuery>(&queries[index])) {
+            return {0, limit->count, index};
+        }
+        if (const auto* select = std::get_if<SelectQuery>(&queries[index])) {
+            return {1, select->columns.size(), index};
+        }
+        return {std::holds_alternative<FilterQuery>(queries[index]) ? 2 : 3, 0, index};
+    };
+    const auto later = [&](std::size_t left, std::size_t right) {
+        return priority(left) > priority(right);
+    };
+    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(later)> ready(later);
+    for (std::size_t index = 0; index < dag.size(); ++index) {
+        if (dag[index].remaining_dependencies == 0) ready.push(index);
+    }
+
+    std::vector<Query> scheduled;
+    scheduled.reserve(queries.size());
+    while (!ready.empty()) {
+        const auto index = ready.top();
+        ready.pop();
+        scheduled.push_back(std::move(queries[index]));
+        for (const auto successor : dag[index].successors) {
+            if (--dag[successor].remaining_dependencies == 0) ready.push(successor);
+        }
+    }
+    if (scheduled.size() != queries.size()) {
+        throw std::logic_error("Cyclic query dependencies");
+    }
+    return scheduled;
 }
 
-std::shared_ptr<const DataFrame::Storage> DataFrame::execute_query(const LimitQuery& query) const {
-    auto output_storage = create_storage(column_names());
-    auto& output = *output_storage;
-    output.rows = std::min(query.count, data_->rows);
+std::vector<DataFrame::Query> DataFrame::simplify_queries(std::vector<Query> queries) {
+    std::size_t output = 0;
+    for (std::size_t input = 0; input < queries.size(); ++input) {
+        auto& current = queries[input];
+        if (output != 0) {
+            auto& previous = queries[output - 1];
+            if (std::holds_alternative<SelectQuery>(previous)
+                && (std::holds_alternative<SelectQuery>(current)
+                    || std::holds_alternative<AggregateQuery>(current))) {
+                // Names and types were validated while constructing the original plan.
+                previous = std::move(current);
+                continue;
+            }
+            if (auto* left = std::get_if<FilterQuery>(&previous)) {
+                if (const auto* right = std::get_if<FilterQuery>(&current)) {
+                    previous = FilterQuery{left->expression & right->expression};
+                    continue;
+                }
+            } else if (auto* left = std::get_if<LimitQuery>(&previous)) {
+                if (const auto* right = std::get_if<LimitQuery>(&current)) {
+                    left->count = std::min(left->count, right->count);
+                    continue;
+                }
+            }
+        }
+        if (output != input) queries[output] = std::move(current);
+        ++output;
+    }
+    queries.erase(queries.begin() + output, queries.end());
+    return queries;
+}
 
-    for (std::size_t column = 0; column < data_->columns.size(); ++column) {
+std::string DataFrame::explain(bool optimized) const {
+    std::ostringstream output;
+    output << "SOURCE\n";
+    for (const auto& query : query_plan(optimized)) {
+        std::visit([&](const auto& operation) {
+            using Operation = std::decay_t<decltype(operation)>;
+            if constexpr (std::is_same_v<Operation, SelectQuery>) {
+                output << "SELECT [";
+                for (std::size_t i = 0; i < operation.columns.size(); ++i) {
+                    if (i) output << ", ";
+                    output << operation.columns[i];
+                }
+                output << "]\n";
+            } else if constexpr (std::is_same_v<Operation, FilterQuery>) {
+                output << "FILTER\n";
+            } else if constexpr (std::is_same_v<Operation, LimitQuery>) {
+                output << "LIMIT " << operation.count << '\n';
+            } else {
+                output << "AGGREGATE " << get_default_name(operation.column, operation.function)
+                       << " -> " << operation.output_name << '\n';
+            }
+        }, query);
+    }
+    return output.str();
+}
+
+std::shared_ptr<const DataFrame::Storage> DataFrame::execute_pipeline(
+    std::span<const Query> queries, const AggregateQuery* next_aggregate) const {
+    // Compile column lookups once per expression, rather than once per row.
+    using Match = std::function<std::optional<bool>(std::size_t)>;
+    const auto compile = [&](const auto& self, const FilterExpression& expression) -> Match {
+        if (expression.kind() == FilterExpression::Kind::Comparison) {
+            const auto& predicate = expression.predicate();
+            const auto index = get_column_index(predicate.column);
+            return std::visit([&]<typename Cell, typename Value>(
+                const std::vector<std::optional<Cell>>& column, const Value& value) -> Match {
+                return [values = &column, value, op = predicate.op](std::size_t row) -> std::optional<bool> {
+                    const auto& cell = (*values)[row];
+                    if (!cell) return std::nullopt;
+                    return matches(*cell, value, op);
+                };
+            }, data_->columns[index], predicate.value);
+        }
+        auto left = self(self, expression.left());
+        if (expression.kind() == FilterExpression::Kind::Not) {
+            return [left = std::move(left)](std::size_t row) -> std::optional<bool> {
+                const auto value = left(row);
+                return value ? std::optional<bool>(!*value) : std::nullopt;
+            };
+        }
+        auto right = self(self, expression.right());
+        return [left = std::move(left), right = std::move(right), kind = expression.kind()](std::size_t row)
+            -> std::optional<bool> {
+            const auto a = left(row);
+            if (kind == FilterExpression::Kind::And) {
+                if (a == false) return false;
+                const auto b = right(row);
+                if (b == false) return false;
+                if (!a || !b) return std::nullopt;
+                return true;
+            }
+            if (a == true) return true;
+            const auto b = right(row);
+            if (b == true) return true;
+            if (!a || !b) return std::nullopt;
+            return false;
+        };
+    };
+    const std::vector<std::string>* columns = &data_->names;
+    std::optional<std::vector<std::size_t>> selected_rows;
+    std::size_t count = data_->rows;
+    for (std::size_t operation = 0; operation < queries.size(); ++operation) {
+        const auto& query = queries[operation];
+        if (const auto* select = std::get_if<SelectQuery>(&query)) {
+            columns = &select->columns;
+        } else if (const auto* limit = std::get_if<LimitQuery>(&query)) {
+            count = std::min(count, limit->count);
+            if (selected_rows) selected_rows->resize(count);
+        } else {
+            const auto& filter = std::get<FilterQuery>(query);
+            if (count == 0) continue;
+            auto maximum_matches = count;
+            for (auto next = operation + 1; next < queries.size(); ++next) {
+                if (std::holds_alternative<FilterQuery>(queries[next])) break;
+                if (const auto* limit = std::get_if<LimitQuery>(&queries[next])) {
+                    maximum_matches = std::min(maximum_matches, limit->count);
+                }
+            }
+            const auto match = compile(compile, filter.expression);
+            if (selected_rows) {
+                std::size_t retained = 0;
+                for (std::size_t index = 0; index < count && retained < maximum_matches; ++index) {
+                    const auto row = (*selected_rows)[index];
+                    if (match(row) == true) (*selected_rows)[retained++] = row;
+                }
+                selected_rows->resize(retained);
+            } else {
+                selected_rows.emplace();
+                selected_rows->reserve(maximum_matches);
+                for (std::size_t row = 0; row < count && selected_rows->size() < maximum_matches; ++row) {
+                    if (match(row) == true) selected_rows->push_back(row);
+                }
+            }
+            count = selected_rows->size();
+        }
+    }
+    // Aggregates consume one column, so other live columns need no materialization.
+    std::vector<std::string> aggregate_columns;
+    if (next_aggregate) {
+        aggregate_columns = {next_aggregate->column};
+        columns = &aggregate_columns;
+    }
+    auto output_storage = create_storage(*columns);
+    auto& output = *output_storage;
+    output.rows = count;
+    for (std::size_t column = 0; column < columns->size(); ++column) {
+        const auto index = get_column_index((*columns)[column]);
         std::visit([&](const auto& values) {
             using TypedColumn = std::decay_t<decltype(values)>;
             auto& destination = std::get<TypedColumn>(output.columns[column]);
-            destination.reserve(output.rows);
-            std::copy_n(values.begin(), output.rows, std::back_inserter(destination));
-        }, data_->columns[column]);
+            destination.reserve(count);
+            if (selected_rows) {
+                for (const auto row : *selected_rows) destination.push_back(values[row]);
+            } else {
+                std::copy_n(values.begin(), count, std::back_inserter(destination));
+            }
+        }, data_->columns[index]);
     }
     return output_storage;
 }
@@ -368,6 +598,17 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_query(const Aggrega
     }, data_->columns[index]);
     output->columns.push_back(std::move(aggregate_column));
     return output;
+}
+
+void DataFrame::validate_expression(const FilterExpression& expression) const {
+    if (expression.kind() == FilterExpression::Kind::Comparison) {
+        validate_predicate(expression.predicate());
+        return;
+    }
+    validate_expression(expression.left());
+    if (expression.kind() != FilterExpression::Kind::Not) {
+        validate_expression(expression.right());
+    }
 }
 
 void DataFrame::validate_predicate(const Predicate& predicate) const {

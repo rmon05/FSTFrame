@@ -15,6 +15,8 @@
 // helper functions
 namespace {
 
+struct ColumnReference { std::string name; };
+
 // Python-to-C++ conversion helpers
 
 std::variant<std::int64_t, double, std::string> python_to_variant(const pybind11::handle& value) {
@@ -108,6 +110,25 @@ std::size_t get_column_index(const DataFrame& dataframe, const std::string& name
 
 // exposed Python module
 PYBIND11_MODULE(_fstframe, m) {
+    pybind11::class_<FilterExpression>(m, "FilterExpression")
+        .def("__and__", &FilterExpression::operator&, pybind11::is_operator())
+        .def("__or__", &FilterExpression::operator|, pybind11::is_operator())
+        .def("__invert__", &FilterExpression::operator~, pybind11::is_operator())
+        .def("__bool__", [](const FilterExpression&) -> bool {
+            throw pybind11::value_error("Use &, |, and ~ to combine filter expressions, with parentheses around comparisons");
+        });
+    auto column = pybind11::class_<ColumnReference>(m, "ColumnExpression");
+    const std::pair<const char*, CompareOp> comparisons[] = {
+        {"__eq__", CompareOp::Equal}, {"__ne__", CompareOp::NotEqual},
+        {"__lt__", CompareOp::Less}, {"__le__", CompareOp::LessEqual},
+        {"__gt__", CompareOp::Greater}, {"__ge__", CompareOp::GreaterEqual}
+    };
+    for (const auto& [name, op] : comparisons) {
+        column.def(name, [op](const ColumnReference& self, const pybind11::handle& value) {
+            return FilterExpression(Predicate{self.name, op, python_to_variant(value)});
+        }, pybind11::is_operator());
+    }
+    m.def("col", [](const std::string& name) { return ColumnReference{name}; }, pybind11::arg("name"));
     pybind11::class_<DataFrame>(m, "DataFrame")
         .def(pybind11::init<>())
         .def("filter",
@@ -115,6 +136,8 @@ PYBIND11_MODULE(_fstframe, m) {
                  return self.filter(Predicate{column, python_to_compare_op(op), python_to_variant(value)});
              },
              pybind11::arg("column"), pybind11::arg("op"), pybind11::arg("value"))
+        .def("filter", pybind11::overload_cast<const FilterExpression&>(&DataFrame::filter, pybind11::const_),
+             pybind11::arg("expression"))
         .def("select", &DataFrame::select, pybind11::arg("columns"))
         .def("aggregate",
              [](const DataFrame& self, const std::string& column, const pybind11::handle& function,
@@ -124,6 +147,7 @@ PYBIND11_MODULE(_fstframe, m) {
              pybind11::arg("column"), pybind11::arg("function"), pybind11::arg("output_name") = "")
         .def("limit", &DataFrame::limit, pybind11::arg("count"))
         .def("execute", &DataFrame::execute)
+        .def("explain", &DataFrame::explain, pybind11::arg("optimized") = true)
         .def("column_names", &DataFrame::column_names)
         .def("row_count", &DataFrame::row_count)
         .def("column", [](const DataFrame& self, std::size_t index) {

@@ -1,0 +1,75 @@
+"""Run with a Release build; no pandas or Polars dependency is required."""
+
+import csv
+from pathlib import Path
+import statistics
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+import fstframe
+
+
+def median_ms(operation):
+    for _ in range(3):
+        operation()
+    samples = []
+    for _ in range(15):
+        started = time.perf_counter_ns()
+        operation()
+        samples.append((time.perf_counter_ns() - started) / 1_000_000)
+    return statistics.median(samples)
+
+
+def main():
+    rows = 100_000
+    with tempfile.TemporaryDirectory(prefix="fstframe-perf-") as directory:
+        path = Path(directory) / "input.csv"
+        with path.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow([f"c{column}" for column in range(24)])
+            for row in range(rows):
+                writer.writerow([row + column for column in range(24)])
+        frame = fstframe.read_csv(str(path))
+        cases = {
+            "select, full limit": [lambda df: df.select(["c0"]), lambda df: df.limit(rows)],
+            "select, small limit": [lambda df: df.select(["c0"]), lambda df: df.limit(10)],
+            "broad filter, select": [lambda df: df.filter("c0", ">=", 0), lambda df: df.select(["c0"])],
+            "one-match filter, select": [lambda df: df.filter("c0", "==", rows - 1),
+                                          lambda df: df.select(["c0"])],
+            "filter, limit, select": [lambda df: df.filter("c0", ">=", 0),
+                                       lambda df: df.limit(10), lambda df: df.select(["c0"])],
+        }
+        expected = [list(range(rows)), list(range(10)), list(range(rows)), [rows - 1], list(range(10))]
+
+        def execute(operations, eager):
+            result = frame
+            for operation in operations:
+                result = operation(result)
+                if eager:
+                    result = result.execute()
+            return result.execute()
+
+        print("100,000 rows x 24 int64 columns; median of 15 runs after 3 warmups")
+        print("Eager baseline executes each operation separately; CSV loading is excluded.")
+        for (name, operations), values in zip(cases.items(), expected):
+            optimized = lambda: execute(operations, eager=False)
+            eager = lambda: execute(operations, eager=True)
+            assert optimized().to_dict() == eager().to_dict() == {"c0": values}, name
+            optimized_ms = median_ms(optimized)
+            eager_ms = median_ms(eager)
+            print(f"{name}: {optimized_ms:.4f} ms optimized; {eager_ms:.4f} ms eager; "
+                  f"{eager_ms / optimized_ms:.2f}x speedup")
+
+        empty = frame.select(["c0"]).limit(0).execute()
+        for count in (32, 128, 512, 1024):
+            plan = empty
+            for _ in range(count // 2):
+                plan = plan.filter("c0", ">=", 0).limit(1)
+            assert plan.execute().to_dict() == {"c0": []}
+            print(f"{count}-operation empty plan: {median_ms(plan.execute):.4f} ms")
+
+
+if __name__ == "__main__":
+    main()

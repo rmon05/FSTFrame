@@ -3,6 +3,7 @@
 #include <memory>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <variant>
@@ -43,6 +44,7 @@ class DataFrame {
 public:
     // PUBLIC INTERFACE (DO NOT CHANGE SIGNATURE)
     DataFrame filter(const Predicate& predicate) const;
+    DataFrame filter(const FilterExpression& expression) const;
     DataFrame select(const std::vector<std::string>& columns) const;
     // An empty output_name defaults to <function>_<column>, e.g. avg_points.
     // Count returns the number of non-null values as int64.
@@ -52,6 +54,8 @@ public:
                         const std::string& output_name = "") const;
     DataFrame limit(std::size_t count) const;
     DataFrame execute() const;
+    // Operations in source-to-result order, before or after optimization.
+    std::string explain(bool optimized = true) const;
 
     using StringColumn = std::vector<std::optional<std::string>>;
     using IntColumn = std::vector<std::optional<std::int64_t>>;
@@ -67,7 +71,7 @@ private:
     };
 
     struct FilterQuery {
-        Predicate predicate;
+        FilterExpression expression;
     };
 
     struct LimitQuery {
@@ -81,6 +85,11 @@ private:
     };
 
     using Query = std::variant<SelectQuery, FilterQuery, LimitQuery, AggregateQuery>;
+
+    struct QueryNode {
+        Query operation;
+        std::shared_ptr<const QueryNode> input;
+    };
 
     struct ColumnInfo {
         enum class Type { String, Int64, Float64 };
@@ -96,18 +105,22 @@ private:
         std::size_t rows = 0;
     };
 
-    std::shared_ptr<const Storage> execute_query(const SelectQuery& query) const;
-    std::shared_ptr<const Storage> execute_query(const FilterQuery& query) const;
-    std::shared_ptr<const Storage> execute_query(const LimitQuery& query) const;
+    std::shared_ptr<const Storage> execute_pipeline(std::span<const Query> queries,
+                                                   const AggregateQuery* next_aggregate) const;
     std::shared_ptr<const Storage> execute_query(const AggregateQuery& query) const;
     std::shared_ptr<Storage> create_storage(const std::vector<std::string>& columns) const;
     std::string get_default_name(const std::string& column, AggregateFn function) const;
     void validate_predicate(const Predicate& predicate) const;
+    void validate_expression(const FilterExpression& expression) const;
     std::size_t get_column_index(const std::string& column) const;
     void reset_selected_columns();
+    std::vector<Query> query_plan(bool optimized) const;
+    static std::vector<Query> simplify_queries(std::vector<Query> queries);
+    std::vector<Query> schedule_queries(std::vector<Query> queries) const;
 
     std::shared_ptr<const Storage> data_ = std::make_shared<const Storage>();
     std::vector<ColumnInfo> selected_column_info_;
-    std::vector<Query> queries_;
+    // Immutable query history; query_plan builds the ordering-constraint DAG.
+    std::shared_ptr<const QueryNode> plan_;
     friend DataFrame read_csv(const std::string& file);
 };

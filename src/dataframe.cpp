@@ -3,6 +3,7 @@
 #include <functional>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <limits>
@@ -15,6 +16,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace {
 
@@ -78,6 +83,60 @@ bool matches(const Cell& cell, const Value& value, CompareOp op) {
     } else {
         throw std::invalid_argument("Incompatible comparison types");
     }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+template <CompareOp Op>
+uint64x2_t compare_lanes(int64x2_t cells, int64x2_t value) {
+    if constexpr (Op == CompareOp::Equal) return vceqq_s64(cells, value);
+    if constexpr (Op == CompareOp::NotEqual) return veorq_u64(vceqq_s64(cells, value), vdupq_n_u64(UINT64_MAX));
+    if constexpr (Op == CompareOp::Less) return vcltq_s64(cells, value);
+    if constexpr (Op == CompareOp::LessEqual) return vcleq_s64(cells, value);
+    if constexpr (Op == CompareOp::Greater) return vcgtq_s64(cells, value);
+    if constexpr (Op == CompareOp::GreaterEqual) return vcgeq_s64(cells, value);
+}
+
+template <CompareOp Op>
+uint64x2_t compare_lanes(float64x2_t cells, float64x2_t value) {
+    if constexpr (Op == CompareOp::Equal) return vceqq_f64(cells, value);
+    if constexpr (Op == CompareOp::NotEqual) return veorq_u64(vceqq_f64(cells, value), vdupq_n_u64(UINT64_MAX));
+    if constexpr (Op == CompareOp::Less) return vcltq_f64(cells, value);
+    if constexpr (Op == CompareOp::LessEqual) return vcleq_f64(cells, value);
+    if constexpr (Op == CompareOp::Greater) return vcgtq_f64(cells, value);
+    if constexpr (Op == CompareOp::GreaterEqual) return vcgeq_f64(cells, value);
+}
+#endif
+
+template <typename Cell, CompareOp Op>
+std::uint64_t numeric_mask(const std::vector<std::optional<Cell>>& column, Cell value,
+                          std::size_t begin, std::size_t count, const std::size_t* indices) {
+    std::uint64_t mask = 0;
+    std::size_t lane = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const auto broadcast = [&] {
+        if constexpr (std::is_same_v<Cell, std::int64_t>) return vdupq_n_s64(value);
+        else return vdupq_n_f64(value);
+    }();
+    for (; lane + 1 < count; lane += 2) {
+        const auto& first = column[indices ? indices[begin + lane] : begin + lane];
+        const auto& second = column[indices ? indices[begin + lane + 1] : begin + lane + 1];
+        // Read optionals through their public API; never assume their physical layout.
+        const Cell values[] = {first.value_or(Cell{}), second.value_or(Cell{})};
+        const auto cells = [&] {
+            if constexpr (std::is_same_v<Cell, std::int64_t>) return vld1q_s64(values);
+            else return vld1q_f64(values);
+        }();
+        const auto compared = compare_lanes<Op>(cells, broadcast);
+        mask |= (std::uint64_t(first.has_value()) & vgetq_lane_u64(compared, 0) & 1) << lane;
+        mask |= (std::uint64_t(second.has_value()) & vgetq_lane_u64(compared, 1) & 1) << (lane + 1);
+    }
+#endif
+    // Portable fallback and the final unpaired lane preserve the same comparisons.
+    for (; lane < count; ++lane) {
+        const auto& cell = column[indices ? indices[begin + lane] : begin + lane];
+        if (cell && matches(*cell, value, Op)) mask |= std::uint64_t{1} << lane;
+    }
+    return mask;
 }
 
 bool is_valid_comparison_operator(CompareOp op) {
@@ -502,6 +561,63 @@ DataFrame::RowMatcher DataFrame::compile_filter(const FilterExpression& expressi
     };
 }
 
+DataFrame::BatchMatcher DataFrame::compile_batch_filter(const FilterExpression& expression) const {
+    if (expression.kind() == FilterExpression::Kind::Not) return {};
+    if (expression.kind() != FilterExpression::Kind::Comparison) {
+        auto left = compile_batch_filter(expression.left());
+        if (!left) return {};
+        auto right = compile_batch_filter(expression.right());
+        if (!right) return {};
+        return [left = std::move(left), right = std::move(right), kind = expression.kind()]
+            (std::size_t begin, std::size_t count, const std::size_t* indices) {
+            const auto a = left(begin, count, indices);
+            if (kind == FilterExpression::Kind::And) return a ? a & right(begin, count, indices) : 0;
+            const auto full = count == 64 ? UINT64_MAX : (std::uint64_t{1} << count) - 1;
+            return a == full ? a : a | right(begin, count, indices);
+        };
+    }
+    const auto& predicate = expression.predicate();
+    const auto index = get_column_index(predicate.column);
+    return std::visit([&]<typename Cell, typename Value>(
+        const std::vector<std::optional<Cell>>& column, const Value& value) -> BatchMatcher {
+        if constexpr (std::is_same_v<Cell, Value>
+                      && (std::is_same_v<Cell, std::int64_t> || std::is_same_v<Cell, double>)) {
+            const auto build = [&]<CompareOp Op>() -> BatchMatcher {
+                return [values = &column, value](std::size_t begin, std::size_t count, const std::size_t* indices) {
+                    return numeric_mask<Cell, Op>(*values, value, begin, count, indices);
+                };
+            };
+            switch (predicate.op) {
+                case CompareOp::Equal: return build.template operator()<CompareOp::Equal>();
+                case CompareOp::NotEqual: return build.template operator()<CompareOp::NotEqual>();
+                case CompareOp::Less: return build.template operator()<CompareOp::Less>();
+                case CompareOp::LessEqual: return build.template operator()<CompareOp::LessEqual>();
+                case CompareOp::Greater: return build.template operator()<CompareOp::Greater>();
+                case CompareOp::GreaterEqual: return build.template operator()<CompareOp::GreaterEqual>();
+            }
+            throw std::invalid_argument("Unknown comparison operator");
+        } else {
+            // Keep mixed numeric comparisons exact and retain nullable NOT semantics.
+            return {};
+        }
+    }, data_->columns[index], predicate.value);
+}
+
+void DataFrame::append_batch_matches(const BatchMatcher& match, std::size_t begin, std::size_t end,
+                                    const std::size_t* indices, std::size_t cap,
+                                    std::vector<std::size_t>& output) {
+    while (begin < end && output.size() < cap) {
+        const auto count = std::min(std::size_t{64}, end - begin);
+        auto mask = match(begin, count, indices);
+        while (mask && output.size() < cap) {
+            const auto candidate = begin + std::countr_zero(mask);
+            output.push_back(indices ? indices[candidate] : candidate);
+            mask &= mask - 1;
+        }
+        begin += count;
+    }
+}
+
 std::size_t DataFrame::filter_limit(std::span<const Query> queries, std::size_t operation, std::size_t count) {
     for (auto next = operation + 1; next < queries.size(); ++next) {
         if (std::holds_alternative<FilterQuery>(queries[next])) break;
@@ -551,6 +667,16 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_pipeline(
             const auto& filter = std::get<FilterQuery>(query);
             if (count == 0) continue;
             const auto maximum_matches = filter_limit(queries, operation, count);
+            const auto batch = maximum_matches >= 64 ? compile_batch_filter(filter.expression) : BatchMatcher{};
+            if (batch) {
+                std::vector<std::size_t> output;
+                output.reserve(maximum_matches);
+                append_batch_matches(batch, 0, count, selected_rows ? selected_rows->data() : nullptr,
+                                     maximum_matches, output);
+                count = output.size();
+                selected_rows = std::move(output);
+                continue;
+            }
             const auto match = compile_filter(filter.expression);
             if (selected_rows) {
                 std::size_t retained = 0;
@@ -621,10 +747,12 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_parallel_pipeline(
             ? std::min(scheduler.worker_count() * 4, (upper_bound + parallel_grain - 1) / parallel_grain)
             : std::size_t{1};
         auto parts = std::make_shared<std::vector<std::vector<std::size_t>>>(chunks);
-        auto match = std::make_shared<const RowMatcher>(compile_filter(filter.expression));
+        auto batch = std::make_shared<const BatchMatcher>(
+            maximum_matches >= 64 ? compile_batch_filter(filter.expression) : BatchMatcher{});
+        auto match = *batch ? nullptr : std::make_shared<const RowMatcher>(compile_filter(filter.expression));
         std::vector<TaskGraph::Id> scans;
         for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
-            scans.push_back(graph.add([input = rows, parts, match, chunk, chunks, maximum_matches] {
+            scans.push_back(graph.add([input = rows, parts, match, batch, chunk, chunks, maximum_matches] {
                 const auto count = input->count;
                 const auto cap = std::min(count, maximum_matches);
                 const bool serial = count < 2 * parallel_grain || cap < count / 2;
@@ -633,9 +761,14 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_parallel_pipeline(
                 const auto end = serial ? count : begin + count / chunks + (chunk < count % chunks);
                 std::vector<std::size_t> matches;
                 matches.reserve(std::min(end - begin, cap));
-                for (auto candidate = begin; candidate < end && matches.size() < cap; ++candidate) {
-                    const auto row = input->indices ? (*input->indices)[candidate] : candidate;
-                    if ((*match)(row) == true) matches.push_back(row);
+                if (*batch) {
+                    append_batch_matches(*batch, begin, end, input->indices ? input->indices->data() : nullptr,
+                                         cap, matches);
+                } else {
+                    for (auto candidate = begin; candidate < end && matches.size() < cap; ++candidate) {
+                        const auto row = input->indices ? (*input->indices)[candidate] : candidate;
+                        if ((*match)(row) == true) matches.push_back(row);
+                    }
                 }
                 (*parts)[chunk] = std::move(matches);
             }, dependencies));

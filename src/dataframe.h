@@ -111,7 +111,12 @@ private:
     std::shared_ptr<const Storage> execute_parallel_pipeline(std::span<const Query> queries,
                                                             const std::vector<std::string>& columns) const;
     using RowMatcher = std::function<std::optional<bool>(std::size_t)>;
+    using BatchMatcher = std::function<std::uint64_t(std::size_t, std::size_t, const std::size_t*)>;
     RowMatcher compile_filter(const FilterExpression& expression) const;
+    BatchMatcher compile_batch_filter(const FilterExpression& expression) const;
+    static void append_batch_matches(const BatchMatcher& match, std::size_t begin, std::size_t end,
+                                     const std::size_t* indices, std::size_t cap,
+                                     std::vector<std::size_t>& output);
     static std::size_t filter_limit(std::span<const Query> queries, std::size_t operation, std::size_t count);
     std::shared_ptr<const Storage> execute_query(const AggregateQuery& query) const;
     std::shared_ptr<Storage> create_storage(const std::vector<std::string>& columns) const;

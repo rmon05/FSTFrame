@@ -79,6 +79,14 @@ the Python GIL, so concurrent Python callers can also share the scheduler.
 Worker failures cancel dependent tasks. Execution waits for running tasks to
 finish before propagating the exception, and the original dataframe stays intact.
 
+Numeric filters evaluate up to 64 candidates per batch and compact matching row
+positions from a bit mask. ARM64 builds use NEON comparisons for pairs of `int64`
+or `double` values; other architectures use the portable scalar batch kernel.
+Numeric AND/OR expressions combine these masks. Missing values remain unknown;
+NOT, strings, mixed numeric types, and limits below 64 matches keep the existing
+scalar evaluator. The same kernels run inside parallel filter tasks. Column
+storage and aggregate arithmetic are unchanged.
+
 ## Optimizer benchmark
 
 After a Release build, run `python benchmarks/optimizer_benchmark.py`. It uses

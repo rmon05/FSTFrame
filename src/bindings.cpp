@@ -146,7 +146,7 @@ PYBIND11_MODULE(_fstframe, m) {
              },
              pybind11::arg("column"), pybind11::arg("function"), pybind11::arg("output_name") = "")
         .def("limit", &DataFrame::limit, pybind11::arg("count"))
-        .def("execute", &DataFrame::execute)
+        .def("execute", &DataFrame::execute, pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("explain", &DataFrame::explain, pybind11::arg("optimized") = true)
         .def("column_names", &DataFrame::column_names)
         .def("row_count", &DataFrame::row_count)

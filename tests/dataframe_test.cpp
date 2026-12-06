@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
 #include <stdexcept>
 
@@ -970,6 +971,93 @@ TEST_F(OptimizerTest, RewritesMatchExecutingEveryOperationSeparately) {
         }
     };
     check(check, input, input, 4);
+}
+
+class ParallelDataFrameTest : public SelectTest {
+protected:
+    static constexpr std::size_t rows = 3 * 65536 + 17;
+    void SetUp() override {
+        SelectTest::SetUp();
+        if (HasFatalFailure()) return;
+        std::ofstream output(directory / "input.csv");
+        output << "id,name,score\n";
+        for (std::size_t row = 0; row < rows; ++row) {
+            output << row << ',' << (row % 2 ? "odd" : "even") << ',';
+            if (row % 7) output << row << ".5";
+            output << '\n';
+        }
+        output.close();
+        ASSERT_TRUE(output);
+        frame = read_csv((directory / "input.csv").string());
+    }
+};
+
+TEST_F(ParallelDataFrameTest, NestedFiltersPreserveOrderTypesAndNullsAcrossChunks) {
+    const FilterExpression high(Predicate{"id", CompareOp::GreaterEqual, std::int64_t{50000}});
+    const FilterExpression even(Predicate{"name", CompareOp::Equal, std::string{"even"}});
+    const FilterExpression low_score(Predicate{"score", CompareOp::Less, 150000.0});
+    const auto pending = frame.filter(high & (even | ~low_score)).select({"score", "id", "name"});
+    const auto result = pending.execute();
+    DataFrame::IntColumn ids;
+    DataFrame::FloatColumn scores;
+    DataFrame::StringColumn names;
+    for (std::size_t row = 50000; row < rows; ++row) {
+        if (row % 2 == 0 || (row % 7 != 0 && row >= 150000)) {
+            ids.push_back(static_cast<std::int64_t>(row));
+            scores.push_back(row % 7 ? std::optional<double>(row + 0.5) : std::nullopt);
+            names.push_back(row % 2 ? "odd" : "even");
+        }
+    }
+    EXPECT_EQ(result.row_count(), ids.size());
+    EXPECT_EQ(result.column(0), DataFrame::Column{scores});
+    EXPECT_EQ(result.column(1), DataFrame::Column{ids});
+    EXPECT_EQ(result.column(2), DataFrame::Column{names});
+    EXPECT_EQ(frame.row_count(), rows);
+    EXPECT_EQ(pending.select({"id"}).execute().column(0), DataFrame::Column{ids});
+}
+
+TEST_F(ParallelDataFrameTest, LimitsUseOneGlobalPrefixAcrossChunkBoundaries) {
+    const auto result = frame.filter({"id", CompareOp::GreaterEqual, std::int64_t{32761}})
+        .limit(100000).filter({"name", CompareOp::Equal, std::string{"even"}})
+        .limit(40000).select({"id"}).execute();
+    DataFrame::IntColumn expected;
+    for (std::int64_t id = 32762; expected.size() < 40000; id += 2) expected.push_back(id);
+    EXPECT_EQ(result.column(0), DataFrame::Column{expected});
+    const auto prefix = frame.limit(150000)
+        .filter({"id", CompareOp::GreaterEqual, std::int64_t{149990}}).select({"id"}).execute();
+    EXPECT_EQ(prefix.column(0), (DataFrame::Column{DataFrame::IntColumn{
+        149990, 149991, 149992, 149993, 149994, 149995, 149996, 149997, 149998, 149999}}));
+}
+
+TEST_F(ParallelDataFrameTest, IndependentColumnsMaterializeWithoutChangingTheSource) {
+    const auto result = frame.select({"name", "score", "id"}).execute();
+    EXPECT_EQ(result.column(0), frame.column(1));
+    EXPECT_EQ(result.column(1), frame.column(2));
+    EXPECT_EQ(result.column(2), frame.column(0));
+    EXPECT_NE(&result.column(0), &frame.column(1));
+    EXPECT_EQ(result.row_count(), rows);
+    const auto empty = frame.filter({"id", CompareOp::Less, std::int64_t{0}}).select({"score"}).execute();
+    EXPECT_EQ(empty.row_count(), 0);
+    EXPECT_TRUE(std::get<DataFrame::FloatColumn>(empty.column(0)).empty());
+}
+
+TEST_F(ParallelDataFrameTest, AggregatesConsumeTheOrderedParallelOutput) {
+    const auto pending = frame.filter({"id", CompareOp::Greater, std::int64_t{0}});
+    const auto mean = pending.aggregate("id", AggregateFn::Avg).execute();
+    EXPECT_EQ(mean.column(0), (DataFrame::Column{DataFrame::FloatColumn{rows / 2.0}}));
+    const auto count = pending.aggregate("score", AggregateFn::Count).execute();
+    EXPECT_EQ(count.column(0), (DataFrame::Column{DataFrame::IntColumn{
+        static_cast<std::int64_t>((rows - 1) - (rows - 1) / 7)}}));
+}
+
+TEST_F(ParallelDataFrameTest, ConcurrentExecutionsShareOnlyImmutableInputs) {
+    const auto ids = frame.filter({"id", CompareOp::GreaterEqual, std::int64_t{100000}}).select({"id"});
+    const auto odds = frame.filter({"name", CompareOp::Equal, std::string{"odd"}}).select({"score"});
+    auto first = std::async(std::launch::async, [&] { return ids.execute(); });
+    auto second = std::async(std::launch::async, [&] { return odds.execute(); });
+    EXPECT_EQ(first.get().row_count(), rows - 100000);
+    EXPECT_EQ(second.get().row_count(), rows / 2);
+    EXPECT_EQ(frame.row_count(), rows);
 }
 
 } // namespace

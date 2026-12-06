@@ -62,6 +62,23 @@ not a guarantee of the cheapest plan. Statistics, direct aggregation without a
 temporary input column, and shared result caching are not implemented. Filtering
 can require one row index per input row; CSV loading remains eager.
 
+## Parallel execution
+
+Large pipelines lower into a physical task DAG. Filter chunks can run together;
+an ordered merge waits for their results and enforces one global limit. Later
+filters wait for that merged row selection. Output columns depend on the final
+row selection and materialize independently into separate buffers.
+
+A shared scheduler dispatches ready tasks on up to eight native worker threads.
+Small inputs and tight early-exit limits keep the serial path. Filter parallelism
+starts at 131,072 candidate rows; multi-column copies require at least 65,536 rows
+and 262,144 output cells. Aggregates still reduce their ordered input serially,
+preserving the existing overflow and floating-point behavior. `execute()` releases
+the Python GIL, so concurrent Python callers can also share the scheduler.
+
+Worker failures cancel dependent tasks. Execution waits for running tasks to
+finish before propagating the exception, and the original dataframe stays intact.
+
 ## Optimizer benchmark
 
 After a Release build, run `python benchmarks/optimizer_benchmark.py`. It uses

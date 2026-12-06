@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -107,6 +108,11 @@ private:
 
     std::shared_ptr<const Storage> execute_pipeline(std::span<const Query> queries,
                                                    const AggregateQuery* next_aggregate) const;
+    std::shared_ptr<const Storage> execute_parallel_pipeline(std::span<const Query> queries,
+                                                            const std::vector<std::string>& columns) const;
+    using RowMatcher = std::function<std::optional<bool>(std::size_t)>;
+    RowMatcher compile_filter(const FilterExpression& expression) const;
+    static std::size_t filter_limit(std::span<const Query> queries, std::size_t operation, std::size_t count);
     std::shared_ptr<const Storage> execute_query(const AggregateQuery& query) const;
     std::shared_ptr<Storage> create_storage(const std::vector<std::string>& columns) const;
     std::string get_default_name(const std::string& column, AggregateFn function) const;

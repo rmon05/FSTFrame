@@ -70,6 +70,19 @@ def main():
             assert plan.execute().to_dict() == {"c0": []}
             print(f"{count}-operation empty plan: {median_ms(plan.execute):.4f} ms")
 
+        large_path = Path(directory) / "large.csv"
+        with large_path.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["c0", "c1", "c2"])
+            writer.writerows((row, row + 1, row + 2) for row in range(1_000_000))
+        large = fstframe.read_csv(str(large_path))
+        for width in (1_000, 10_000, 100_000):
+            upper = 333_333 + width
+            plan = (large.filter("c0", ">=", 333_333).filter("c0", "<=", upper)
+                    .aggregate("c1", "max"))
+            assert plan.execute().to_dict() == {"max_c1": [upper + 1]}
+            print(f"1M-row filter/aggregate, {width + 1} matches: {median_ms(plan.execute):.4f} ms")
+
 
 if __name__ == "__main__":
     main()

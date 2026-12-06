@@ -6,8 +6,10 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(fstframe src/dataframe.cpp src/read_csv.cpp)
+find_package(Threads REQUIRED)
+add_library(fstframe src/dataframe.cpp src/read_csv.cpp src/task_graph.cpp)
 target_include_directories(fstframe PUBLIC src)
+target_link_libraries(fstframe PUBLIC Threads::Threads)
 
 # configure and build Python extension
 find_package(Python 3 REQUIRED COMPONENTS Interpreter Development.Module)
@@ -51,4 +53,8 @@ if(BUILD_TESTING)
     add_executable(dataframe_test tests/dataframe_test.cpp)
     target_link_libraries(dataframe_test PRIVATE fstframe GTest::gtest_main)
     gtest_discover_tests(dataframe_test)
+
+    add_executable(task_graph_test tests/task_graph_test.cpp)
+    target_link_libraries(task_graph_test PRIVATE fstframe GTest::gtest_main)
+    gtest_discover_tests(task_graph_test)
 endif()

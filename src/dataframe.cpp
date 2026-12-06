@@ -1,4 +1,5 @@
 #include "dataframe.h"
+#include "task_graph.h"
 #include <functional>
 
 #include <algorithm>
@@ -16,6 +17,8 @@
 #include <utility>
 
 namespace {
+
+constexpr std::size_t parallel_grain = 64 * 1024;
 
 // Values of the same type can be compared directly.
 template <typename T>
@@ -459,69 +462,96 @@ std::string DataFrame::explain(bool optimized) const {
     return output.str();
 }
 
+DataFrame::RowMatcher DataFrame::compile_filter(const FilterExpression& expression) const {
+    // Compile column lookups once per expression, rather than once per row.
+    if (expression.kind() == FilterExpression::Kind::Comparison) {
+        const auto& predicate = expression.predicate();
+        const auto index = get_column_index(predicate.column);
+        return std::visit([&]<typename Cell, typename Value>(
+            const std::vector<std::optional<Cell>>& column, const Value& value) -> RowMatcher {
+            return [values = &column, value, op = predicate.op](std::size_t row) -> std::optional<bool> {
+                const auto& cell = (*values)[row];
+                if (!cell) return std::nullopt;
+                return matches(*cell, value, op);
+            };
+        }, data_->columns[index], predicate.value);
+    }
+    auto left = compile_filter(expression.left());
+    if (expression.kind() == FilterExpression::Kind::Not) {
+        return [left = std::move(left)](std::size_t row) -> std::optional<bool> {
+            const auto value = left(row);
+            return value ? std::optional<bool>(!*value) : std::nullopt;
+        };
+    }
+    auto right = compile_filter(expression.right());
+    return [left = std::move(left), right = std::move(right), kind = expression.kind()](std::size_t row)
+        -> std::optional<bool> {
+        const auto a = left(row);
+        if (kind == FilterExpression::Kind::And) {
+            if (a == false) return false;
+            const auto b = right(row);
+            if (b == false) return false;
+            if (!a || !b) return std::nullopt;
+            return true;
+        }
+        if (a == true) return true;
+        const auto b = right(row);
+        if (b == true) return true;
+        if (!a || !b) return std::nullopt;
+        return false;
+    };
+}
+
+std::size_t DataFrame::filter_limit(std::span<const Query> queries, std::size_t operation, std::size_t count) {
+    for (auto next = operation + 1; next < queries.size(); ++next) {
+        if (std::holds_alternative<FilterQuery>(queries[next])) break;
+        if (const auto* limit = std::get_if<LimitQuery>(&queries[next])) count = std::min(count, limit->count);
+    }
+    return count;
+}
+
 std::shared_ptr<const DataFrame::Storage> DataFrame::execute_pipeline(
     std::span<const Query> queries, const AggregateQuery* next_aggregate) const {
-    // Compile column lookups once per expression, rather than once per row.
-    using Match = std::function<std::optional<bool>(std::size_t)>;
-    const auto compile = [&](const auto& self, const FilterExpression& expression) -> Match {
-        if (expression.kind() == FilterExpression::Kind::Comparison) {
-            const auto& predicate = expression.predicate();
-            const auto index = get_column_index(predicate.column);
-            return std::visit([&]<typename Cell, typename Value>(
-                const std::vector<std::optional<Cell>>& column, const Value& value) -> Match {
-                return [values = &column, value, op = predicate.op](std::size_t row) -> std::optional<bool> {
-                    const auto& cell = (*values)[row];
-                    if (!cell) return std::nullopt;
-                    return matches(*cell, value, op);
-                };
-            }, data_->columns[index], predicate.value);
-        }
-        auto left = self(self, expression.left());
-        if (expression.kind() == FilterExpression::Kind::Not) {
-            return [left = std::move(left)](std::size_t row) -> std::optional<bool> {
-                const auto value = left(row);
-                return value ? std::optional<bool>(!*value) : std::nullopt;
-            };
-        }
-        auto right = self(self, expression.right());
-        return [left = std::move(left), right = std::move(right), kind = expression.kind()](std::size_t row)
-            -> std::optional<bool> {
-            const auto a = left(row);
-            if (kind == FilterExpression::Kind::And) {
-                if (a == false) return false;
-                const auto b = right(row);
-                if (b == false) return false;
-                if (!a || !b) return std::nullopt;
-                return true;
-            }
-            if (a == true) return true;
-            const auto b = right(row);
-            if (b == true) return true;
-            if (!a || !b) return std::nullopt;
-            return false;
-        };
-    };
     const std::vector<std::string>* columns = &data_->names;
-    std::optional<std::vector<std::size_t>> selected_rows;
-    std::size_t count = data_->rows;
+    std::size_t upper_bound = data_->rows;
+    bool parallel_filter = false;
     for (std::size_t operation = 0; operation < queries.size(); ++operation) {
         const auto& query = queries[operation];
         if (const auto* select = std::get_if<SelectQuery>(&query)) {
             columns = &select->columns;
+        } else if (const auto* limit = std::get_if<LimitQuery>(&query)) {
+            upper_bound = std::min(upper_bound, limit->count);
+        } else {
+            const auto maximum_matches = filter_limit(queries, operation, upper_bound);
+            parallel_filter |= upper_bound >= 2 * parallel_grain && maximum_matches >= upper_bound / 2;
+            upper_bound = maximum_matches;
+        }
+    }
+    std::vector<std::string> aggregate_columns;
+    if (next_aggregate) {
+        aggregate_columns = {next_aggregate->column};
+        columns = &aggregate_columns;
+    }
+    const bool parallel_copy = upper_bound >= parallel_grain && columns->size() >= 2
+        && columns->size() >= (4 * parallel_grain + upper_bound - 1) / upper_bound;
+    if ((parallel_filter || parallel_copy) && TaskScheduler::default_worker_count() > 1) {
+        return execute_parallel_pipeline(queries, *columns);
+    }
+
+    std::optional<std::vector<std::size_t>> selected_rows;
+    std::size_t count = data_->rows;
+    for (std::size_t operation = 0; operation < queries.size(); ++operation) {
+        const auto& query = queries[operation];
+        if (std::holds_alternative<SelectQuery>(query)) {
+            continue;
         } else if (const auto* limit = std::get_if<LimitQuery>(&query)) {
             count = std::min(count, limit->count);
             if (selected_rows) selected_rows->resize(count);
         } else {
             const auto& filter = std::get<FilterQuery>(query);
             if (count == 0) continue;
-            auto maximum_matches = count;
-            for (auto next = operation + 1; next < queries.size(); ++next) {
-                if (std::holds_alternative<FilterQuery>(queries[next])) break;
-                if (const auto* limit = std::get_if<LimitQuery>(&queries[next])) {
-                    maximum_matches = std::min(maximum_matches, limit->count);
-                }
-            }
-            const auto match = compile(compile, filter.expression);
+            const auto maximum_matches = filter_limit(queries, operation, count);
+            const auto match = compile_filter(filter.expression);
             if (selected_rows) {
                 std::size_t retained = 0;
                 for (std::size_t index = 0; index < count && retained < maximum_matches; ++index) {
@@ -538,12 +568,6 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_pipeline(
             }
             count = selected_rows->size();
         }
-    }
-    // Aggregates consume one column, so other live columns need no materialization.
-    std::vector<std::string> aggregate_columns;
-    if (next_aggregate) {
-        aggregate_columns = {next_aggregate->column};
-        columns = &aggregate_columns;
     }
     auto output_storage = create_storage(*columns);
     auto& output = *output_storage;
@@ -562,6 +586,98 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_pipeline(
         }, data_->columns[index]);
     }
     return output_storage;
+}
+
+std::shared_ptr<const DataFrame::Storage> DataFrame::execute_parallel_pipeline(
+    std::span<const Query> queries, const std::vector<std::string>& columns) const {
+    struct RowSelection {
+        std::size_t count = 0;
+        std::shared_ptr<const std::vector<std::size_t>> indices;
+    };
+    TaskGraph graph;
+    auto& scheduler = TaskScheduler::shared();
+    std::shared_ptr<const RowSelection> rows = std::make_shared<RowSelection>(data_->rows, nullptr);
+    std::vector<TaskGraph::Id> dependencies;
+    auto upper_bound = data_->rows;
+    for (std::size_t operation = 0; operation < queries.size(); ++operation) {
+        const auto& query = queries[operation];
+        if (std::holds_alternative<SelectQuery>(query)) continue;
+        if (const auto* limit = std::get_if<LimitQuery>(&query)) {
+            if (limit->count >= upper_bound) continue;
+            upper_bound = limit->count;
+            auto output = std::make_shared<RowSelection>();
+            const auto id = graph.add([input = rows, output, count = limit->count] {
+                output->count = std::min(count, input->count);
+                output->indices = input->indices;
+            }, dependencies);
+            rows = output;
+            dependencies = {id};
+            continue;
+        }
+        if (upper_bound == 0) continue;
+        const auto& filter = std::get<FilterQuery>(query);
+        const auto maximum_matches = filter_limit(queries, operation, upper_bound);
+        const auto chunks = upper_bound >= 2 * parallel_grain && maximum_matches >= upper_bound / 2
+            ? std::min(scheduler.worker_count() * 4, (upper_bound + parallel_grain - 1) / parallel_grain)
+            : std::size_t{1};
+        auto parts = std::make_shared<std::vector<std::vector<std::size_t>>>(chunks);
+        auto match = std::make_shared<const RowMatcher>(compile_filter(filter.expression));
+        std::vector<TaskGraph::Id> scans;
+        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
+            scans.push_back(graph.add([input = rows, parts, match, chunk, chunks, maximum_matches] {
+                const auto count = input->count;
+                const auto cap = std::min(count, maximum_matches);
+                const bool serial = count < 2 * parallel_grain || cap < count / 2;
+                if (serial && chunk != 0) return;
+                const auto begin = serial ? 0 : (count / chunks) * chunk + std::min(count % chunks, chunk);
+                const auto end = serial ? count : begin + count / chunks + (chunk < count % chunks);
+                std::vector<std::size_t> matches;
+                matches.reserve(std::min(end - begin, cap));
+                for (auto candidate = begin; candidate < end && matches.size() < cap; ++candidate) {
+                    const auto row = input->indices ? (*input->indices)[candidate] : candidate;
+                    if ((*match)(row) == true) matches.push_back(row);
+                }
+                (*parts)[chunk] = std::move(matches);
+            }, dependencies));
+        }
+        auto output = std::make_shared<RowSelection>();
+        const auto merge = graph.add([parts, output, maximum_matches] {
+            std::size_t count = 0;
+            for (const auto& part : *parts) count = std::min(maximum_matches, count + part.size());
+            auto indices = std::make_shared<std::vector<std::size_t>>();
+            indices->reserve(count);
+            for (const auto& part : *parts) {
+                const auto take = std::min(count - indices->size(), part.size());
+                indices->insert(indices->end(), part.begin(), part.begin() + take);
+                if (indices->size() == count) break;
+            }
+            output->count = count;
+            output->indices = std::move(indices);
+        }, scans);
+        rows = output;
+        dependencies = {merge};
+        upper_bound = maximum_matches;
+    }
+    auto output = create_storage(columns);
+    for (std::size_t column = 0; column < columns.size(); ++column) {
+        const auto index = get_column_index(columns[column]);
+        graph.add([this, rows, output, column, index] {
+            std::visit([&](const auto& values) {
+                using TypedColumn = std::decay_t<decltype(values)>;
+                TypedColumn destination;
+                destination.reserve(rows->count);
+                if (rows->indices) {
+                    for (std::size_t i = 0; i < rows->count; ++i) destination.push_back(values[(*rows->indices)[i]]);
+                } else {
+                    std::copy_n(values.begin(), rows->count, std::back_inserter(destination));
+                }
+                output->columns[column] = std::move(destination);
+            }, data_->columns[index]);
+        }, dependencies);
+    }
+    graph.run(scheduler);
+    output->rows = rows->count;
+    return output;
 }
 
 std::shared_ptr<DataFrame::Storage> DataFrame::create_storage(

@@ -2,6 +2,7 @@
 .venv/
 venv/
 build/
+build-coverage/
 **/__pycache__/
 **.pyd
 **.so

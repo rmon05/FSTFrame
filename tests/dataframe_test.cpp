@@ -211,6 +211,21 @@ TEST_F(FilterTest, CombinesExpressionsWithoutDuplicatingRows) {
     EXPECT_THROW(projected.select({"points"}).filter(high_score | team_a), std::invalid_argument);
 }
 
+TEST_F(FilterTest, BooleanExpressionsCoverAllNullTruthValuePairs) {
+    const auto input = parse(
+        "id,left,right\n"
+        "1,1,1\n2,1,0\n3,1,\n"
+        "4,0,1\n5,0,0\n6,0,\n"
+        "7,,1\n8,,0\n9,,\n");
+    const FilterExpression left({"left", CompareOp::Equal, std::int64_t{1}});
+    const FilterExpression right({"right", CompareOp::Equal, std::int64_t{1}});
+
+    EXPECT_EQ(input.filter(left & right).execute().column(0),
+              (DataFrame::Column{DataFrame::IntColumn{1}}));
+    EXPECT_EQ(input.filter(left | right).execute().column(0),
+              (DataFrame::Column{DataFrame::IntColumn{1, 2, 3, 4, 7}}));
+}
+
 TEST_F(FilterTest, RejectsIncompatibleTypesImmediately) {
     EXPECT_THROW(frame.filter({"id", CompareOp::Equal, std::string{"1"}}), std::invalid_argument);
     EXPECT_THROW(frame.filter({"score", CompareOp::Equal, std::string{"1.5"}}), std::invalid_argument);
@@ -345,6 +360,8 @@ TEST_F(FilterTest, NumericPredicatesHandleInfinityAndNanWithoutInvalidConversion
     EXPECT_EQ(frame.filter({"id", CompareOp::Greater, -infinity}).execute().row_count(), 2);
     EXPECT_EQ(frame.filter({"id", CompareOp::Equal, nan}).execute().row_count(), 0);
     EXPECT_EQ(frame.filter({"id", CompareOp::NotEqual, nan}).execute().row_count(), 2);
+    EXPECT_EQ(frame.filter({"score", CompareOp::Equal, nan}).execute().row_count(), 0);
+    EXPECT_EQ(frame.filter({"score", CompareOp::NotEqual, nan}).execute().row_count(), 1);
 }
 
 TEST_F(FilterTest, RejectsInvalidOperatorAtFilterCall) {

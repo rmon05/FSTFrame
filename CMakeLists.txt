@@ -11,6 +11,17 @@ add_library(fstframe src/dataframe.cpp src/read_csv.cpp src/task_graph.cpp)
 target_include_directories(fstframe PUBLIC src)
 target_link_libraries(fstframe PUBLIC Threads::Threads)
 
+# enable GCC instrumentation for gcovr line and branch coverage reports
+option(FSTFRAME_ENABLE_COVERAGE "Enable GCC coverage instrumentation" OFF)
+if(FSTFRAME_ENABLE_COVERAGE)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        message(FATAL_ERROR "FSTFRAME_ENABLE_COVERAGE requires GCC")
+    endif()
+
+    target_compile_options(fstframe PRIVATE --coverage -O0 -g)
+    target_link_options(fstframe INTERFACE --coverage)
+endif()
+
 # configure and build Python extension
 find_package(Python 3 REQUIRED COMPONENTS Interpreter Development.Module)
 include(FetchContent)
@@ -48,13 +59,24 @@ if(BUILD_TESTING)
     target_link_libraries(read_csv_test PRIVATE fstframe GTest::gtest_main)
 
     include(GoogleTest)
-    gtest_discover_tests(read_csv_test)
 
     add_executable(dataframe_test tests/dataframe_test.cpp)
     target_link_libraries(dataframe_test PRIVATE fstframe GTest::gtest_main)
-    gtest_discover_tests(dataframe_test)
 
     add_executable(task_graph_test tests/task_graph_test.cpp)
     target_link_libraries(task_graph_test PRIVATE fstframe GTest::gtest_main)
+
+    gtest_discover_tests(read_csv_test)
+    gtest_discover_tests(dataframe_test)
     gtest_discover_tests(task_graph_test)
+
+    if(FSTFRAME_ENABLE_COVERAGE)
+        # Instrument test translation units so inline code is included in coverage reports.
+        # Exercise the portable stream fallback for floating-point parsing.
+        target_compile_definitions(fstframe PRIVATE FSTFRAME_FORCE_FLOAT_STREAM_PARSER)
+        target_compile_options(read_csv_test PRIVATE --coverage -O0 -g)
+        target_compile_options(dataframe_test PRIVATE --coverage -O0 -g)
+        target_compile_options(task_graph_test PRIVATE --coverage -O0 -g)
+    endif()
+
 endif()

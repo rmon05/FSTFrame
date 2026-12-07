@@ -150,6 +150,12 @@ TEST_F(ReadCsvTest, InfersFloatEvenWhenFirstValueIsFloat) {
     EXPECT_EQ(values, (DataFrame::FloatColumn{0.5, 2.0, 300.0, -4.0}));
 }
 
+TEST_F(ReadCsvTest, AcceptsDecimalPointsAndExponentSigns) {
+    const auto frame = parse("value\n1.\n.5\n-1E+2\n0e-9999\n");
+    const auto& values = std::get<DataFrame::FloatColumn>(frame.column(0));
+    EXPECT_EQ(values, (DataFrame::FloatColumn{1.0, 0.5, -100.0, 0.0}));
+}
+
 TEST_F(ReadCsvTest, FallsBackToOriginalStringsAfterIntegerAndFloatValues) {
     const auto frame = parse("value\n020\n2.50\n\ntext\n3\n");
     const auto& values = std::get<DataFrame::StringColumn>(frame.column(0));
@@ -188,6 +194,7 @@ TEST_P(NonnumericCsvTest, PreservesStringsWhenNumericParsingFails) {
 INSTANTIATE_TEST_SUITE_P(
     InvalidNumbers, NonnumericCsvTest,
     testing::Values("12abc", "1.2.3", " 2", "2 ", "+-2", "++2", "+", "-",
-                    "nan", "inf", "-inf", "1e9999", "1e-9999", "0x10"));
+                    ".", "1e", "1e+", "1e-", "nan", "inf", "-inf",
+                    "1e9999", "1e-9999", "0x10"));
 
 } // namespace

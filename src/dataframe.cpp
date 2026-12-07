@@ -1,5 +1,5 @@
 #include "dataframe.h"
-#include "task_graph.h"
+#include "task_scheduler.h"
 #include <functional>
 
 #include <algorithm>
@@ -8,12 +8,9 @@
 #include <compare>
 #include <limits>
 #include <iterator>
-#include <queue>
 #include <sstream>
 #include <stdexcept>
-#include <tuple>
 #include <type_traits>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -365,117 +362,22 @@ std::vector<DataFrame::Query> DataFrame::query_plan(bool optimized) const {
     std::reverse(queries.begin(), queries.end());
     if (!optimized) return queries;
 
-    queries = simplify_queries(std::move(queries));
-    queries = schedule_queries(std::move(queries));
     return simplify_queries(std::move(queries));
 }
 
-std::vector<DataFrame::Query> DataFrame::schedule_queries(std::vector<Query> queries) const {
-    if (queries.size() < 2) return queries;
-    struct DependencyNode {
-        std::vector<std::size_t> successors;
-        std::size_t remaining_dependencies = 0;
-    };
-    std::vector<DependencyNode> dag(queries.size());
-    const auto depend = [&](std::optional<std::size_t> before, std::size_t after) {
-        if (before) {
-            dag[*before].successors.push_back(after);
-            ++dag[after].remaining_dependencies;
-        }
-    };
-    std::optional<std::size_t> last_row_operation, last_selection, last_aggregate;
-    std::unordered_map<std::string, std::size_t> last_read;
-    auto available_columns = data_->names;
-    for (std::size_t index = 0; index < queries.size(); ++index) {
-        depend(last_aggregate, index);
-        if (const auto* select = std::get_if<SelectQuery>(&queries[index])) {
-            depend(last_selection, index);
-            const std::unordered_set<std::string> kept(select->columns.begin(), select->columns.end());
-            std::optional<std::size_t> last_conflict;
-            for (const auto& name : available_columns) {
-                if (kept.contains(name)) continue;
-                if (const auto read = last_read.find(name); read != last_read.end()) {
-                    if (!last_conflict || read->second > *last_conflict) last_conflict = read->second;
-                    last_read.erase(read);
-                }
-            }
-            // The row-operation chain also orders every earlier conflicting filter.
-            depend(last_conflict, index);
-            last_selection = index;
-            available_columns = select->columns;
-        } else if (const auto* filter = std::get_if<FilterQuery>(&queries[index])) {
-            depend(last_row_operation, index);
-            last_row_operation = index;
-            const auto record_reads = [&](const auto& self, const FilterExpression& expression) -> void {
-                if (expression.kind() == FilterExpression::Kind::Comparison) {
-                    last_read[expression.predicate().column] = index;
-                } else {
-                    self(self, expression.left());
-                    if (expression.kind() != FilterExpression::Kind::Not) self(self, expression.right());
-                }
-            };
-            record_reads(record_reads, filter->expression);
-        } else if (std::holds_alternative<LimitQuery>(queries[index])) {
-            depend(last_row_operation, index);
-            last_row_operation = index;
-        } else {
-            depend(last_row_operation, index);
-            depend(last_selection, index);
-            last_aggregate = index;
-            last_row_operation.reset();
-            last_selection.reset();
-            last_read.clear();
-            available_columns = {std::get<AggregateQuery>(queries[index]).output_name};
-        }
-    }
-
-    // shortcut: static priorities; use measured costs/selectivity when choosing competing plans.
-    const auto priority = [&](std::size_t index) -> std::tuple<int, std::size_t, std::size_t> {
-        if (const auto* limit = std::get_if<LimitQuery>(&queries[index])) {
-            return {0, limit->count, index};
-        }
-        if (const auto* select = std::get_if<SelectQuery>(&queries[index])) {
-            return {1, select->columns.size(), index};
-        }
-        return {std::holds_alternative<FilterQuery>(queries[index]) ? 2 : 3, 0, index};
-    };
-    const auto later = [&](std::size_t left, std::size_t right) {
-        return priority(left) > priority(right);
-    };
-    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(later)> ready(later);
-    for (std::size_t index = 0; index < dag.size(); ++index) {
-        if (dag[index].remaining_dependencies == 0) ready.push(index);
-    }
-
-    std::vector<Query> scheduled;
-    scheduled.reserve(queries.size());
-    while (!ready.empty()) {
-        const auto index = ready.top();
-        ready.pop();
-        scheduled.push_back(std::move(queries[index]));
-        for (const auto successor : dag[index].successors) {
-            if (--dag[successor].remaining_dependencies == 0) ready.push(successor);
-        }
-    }
-    if (scheduled.size() != queries.size()) {
-        throw std::logic_error("Cyclic query dependencies");
-    }
-    return scheduled;
-}
-
 std::vector<DataFrame::Query> DataFrame::simplify_queries(std::vector<Query> queries) {
+    std::optional<SelectQuery> selection;
     std::size_t output = 0;
     for (std::size_t input = 0; input < queries.size(); ++input) {
         auto& current = queries[input];
+        if (auto* select = std::get_if<SelectQuery>(&current)) {
+            // Schema validation already ran; defer the final projection until materialization.
+            selection = std::move(*select);
+            continue;
+        }
+        if (std::holds_alternative<AggregateQuery>(current)) selection.reset();
         if (output != 0) {
             auto& previous = queries[output - 1];
-            if (std::holds_alternative<SelectQuery>(previous)
-                && (std::holds_alternative<SelectQuery>(current)
-                    || std::holds_alternative<AggregateQuery>(current))) {
-                // Names and types were validated while constructing the original plan.
-                previous = std::move(current);
-                continue;
-            }
             if (auto* left = std::get_if<FilterQuery>(&previous)) {
                 if (const auto* right = std::get_if<FilterQuery>(&current)) {
                     previous = FilterQuery{left->expression & right->expression};
@@ -492,6 +394,7 @@ std::vector<DataFrame::Query> DataFrame::simplify_queries(std::vector<Query> que
         ++output;
     }
     queries.erase(queries.begin() + output, queries.end());
+    if (selection) queries.emplace_back(std::move(*selection));
     return queries;
 }
 
@@ -716,100 +619,71 @@ std::shared_ptr<const DataFrame::Storage> DataFrame::execute_pipeline(
 
 std::shared_ptr<const DataFrame::Storage> DataFrame::execute_parallel_pipeline(
     std::span<const Query> queries, const std::vector<std::string>& columns) const {
-    struct RowSelection {
-        std::size_t count = 0;
-        std::shared_ptr<const std::vector<std::size_t>> indices;
-    };
-    TaskGraph graph;
     auto& scheduler = TaskScheduler::shared();
-    std::shared_ptr<const RowSelection> rows = std::make_shared<RowSelection>(data_->rows, nullptr);
-    std::vector<TaskGraph::Id> dependencies;
-    auto upper_bound = data_->rows;
+    std::optional<std::vector<std::size_t>> selected_rows;
+    auto count = data_->rows;
     for (std::size_t operation = 0; operation < queries.size(); ++operation) {
         const auto& query = queries[operation];
         if (std::holds_alternative<SelectQuery>(query)) continue;
         if (const auto* limit = std::get_if<LimitQuery>(&query)) {
-            if (limit->count >= upper_bound) continue;
-            upper_bound = limit->count;
-            auto output = std::make_shared<RowSelection>();
-            const auto id = graph.add([input = rows, output, count = limit->count] {
-                output->count = std::min(count, input->count);
-                output->indices = input->indices;
-            }, dependencies);
-            rows = output;
-            dependencies = {id};
+            count = std::min(count, limit->count);
+            if (selected_rows) selected_rows->resize(count);
             continue;
         }
-        if (upper_bound == 0) continue;
+        if (count == 0) continue;
         const auto& filter = std::get<FilterQuery>(query);
-        const auto maximum_matches = filter_limit(queries, operation, upper_bound);
-        const auto chunks = upper_bound >= 2 * parallel_grain && maximum_matches >= upper_bound / 2
-            ? std::min(scheduler.worker_count() * 4, (upper_bound + parallel_grain - 1) / parallel_grain)
+        const auto maximum_matches = filter_limit(queries, operation, count);
+        const auto chunks = count >= 2 * parallel_grain && maximum_matches >= count / 2
+            ? std::min(scheduler.worker_count() * 4, (count + parallel_grain - 1) / parallel_grain)
             : std::size_t{1};
-        auto parts = std::make_shared<std::vector<std::vector<std::size_t>>>(chunks);
-        auto batch = std::make_shared<const BatchMatcher>(
-            maximum_matches >= 64 ? compile_batch_filter(filter.expression) : BatchMatcher{});
-        auto match = *batch ? nullptr : std::make_shared<const RowMatcher>(compile_filter(filter.expression));
-        std::vector<TaskGraph::Id> scans;
-        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
-            scans.push_back(graph.add([input = rows, parts, match, batch, chunk, chunks, maximum_matches] {
-                const auto count = input->count;
-                const auto cap = std::min(count, maximum_matches);
-                const bool serial = count < 2 * parallel_grain || cap < count / 2;
-                if (serial && chunk != 0) return;
-                const auto begin = serial ? 0 : (count / chunks) * chunk + std::min(count % chunks, chunk);
-                const auto end = serial ? count : begin + count / chunks + (chunk < count % chunks);
-                std::vector<std::size_t> matches;
-                matches.reserve(std::min(end - begin, cap));
-                if (*batch) {
-                    append_batch_matches(*batch, begin, end, input->indices ? input->indices->data() : nullptr,
-                                         cap, matches);
-                } else {
-                    for (auto candidate = begin; candidate < end && matches.size() < cap; ++candidate) {
-                        const auto row = input->indices ? (*input->indices)[candidate] : candidate;
-                        if ((*match)(row) == true) matches.push_back(row);
-                    }
+        std::vector<std::vector<std::size_t>> parts(chunks);
+        const auto batch = maximum_matches >= 64 ? compile_batch_filter(filter.expression) : BatchMatcher{};
+        const auto match = batch ? RowMatcher{} : compile_filter(filter.expression);
+        const auto* indices = selected_rows ? selected_rows->data() : nullptr;
+        scheduler.run(chunks, [&](std::size_t chunk) {
+            const auto begin = (count / chunks) * chunk + std::min(count % chunks, chunk);
+            const auto end = begin + count / chunks + (chunk < count % chunks);
+            // Keep vector metadata local to avoid false sharing between adjacent chunk outputs.
+            std::vector<std::size_t> matches;
+            matches.reserve(std::min(end - begin, maximum_matches));
+            if (batch) {
+                append_batch_matches(batch, begin, end, indices, maximum_matches, matches);
+            } else {
+                for (auto candidate = begin; candidate < end && matches.size() < maximum_matches; ++candidate) {
+                    const auto row = indices ? indices[candidate] : candidate;
+                    if (match(row) == true) matches.push_back(row);
                 }
-                (*parts)[chunk] = std::move(matches);
-            }, dependencies));
-        }
-        auto output = std::make_shared<RowSelection>();
-        const auto merge = graph.add([parts, output, maximum_matches] {
-            std::size_t count = 0;
-            for (const auto& part : *parts) count = std::min(maximum_matches, count + part.size());
-            auto indices = std::make_shared<std::vector<std::size_t>>();
-            indices->reserve(count);
-            for (const auto& part : *parts) {
-                const auto take = std::min(count - indices->size(), part.size());
-                indices->insert(indices->end(), part.begin(), part.begin() + take);
-                if (indices->size() == count) break;
             }
-            output->count = count;
-            output->indices = std::move(indices);
-        }, scans);
-        rows = output;
-        dependencies = {merge};
-        upper_bound = maximum_matches;
+            parts[chunk] = std::move(matches);
+        });
+        std::size_t retained = 0;
+        for (const auto& part : parts) retained = std::min(maximum_matches, retained + part.size());
+        std::vector<std::size_t> output;
+        output.reserve(retained);
+        for (const auto& part : parts) {
+            const auto take = std::min(retained - output.size(), part.size());
+            output.insert(output.end(), part.begin(), part.begin() + take);
+            if (output.size() == retained) break;
+        }
+        count = retained;
+        selected_rows = std::move(output);
     }
     auto output = create_storage(columns);
-    for (std::size_t column = 0; column < columns.size(); ++column) {
+    scheduler.run(columns.size(), [&](std::size_t column) {
         const auto index = get_column_index(columns[column]);
-        graph.add([this, rows, output, column, index] {
-            std::visit([&](const auto& values) {
-                using TypedColumn = std::decay_t<decltype(values)>;
-                TypedColumn destination;
-                destination.reserve(rows->count);
-                if (rows->indices) {
-                    for (std::size_t i = 0; i < rows->count; ++i) destination.push_back(values[(*rows->indices)[i]]);
-                } else {
-                    std::copy_n(values.begin(), rows->count, std::back_inserter(destination));
-                }
-                output->columns[column] = std::move(destination);
-            }, data_->columns[index]);
-        }, dependencies);
-    }
-    graph.run(scheduler);
-    output->rows = rows->count;
+        std::visit([&](const auto& values) {
+            using TypedColumn = std::decay_t<decltype(values)>;
+            TypedColumn destination;
+            destination.reserve(count);
+            if (selected_rows) {
+                for (const auto row : *selected_rows) destination.push_back(values[row]);
+            } else {
+                std::copy_n(values.begin(), count, std::back_inserter(destination));
+            }
+            output->columns[column] = std::move(destination);
+        }, data_->columns[index]);
+    });
+    output->rows = count;
     return output;
 }
 

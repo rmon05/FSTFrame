@@ -127,11 +127,10 @@ private:
     void reset_selected_columns();
     std::vector<Query> query_plan(bool optimized) const;
     static std::vector<Query> simplify_queries(std::vector<Query> queries);
-    std::vector<Query> schedule_queries(std::vector<Query> queries) const;
 
     std::shared_ptr<const Storage> data_ = std::make_shared<const Storage>();
     std::vector<ColumnInfo> selected_column_info_;
-    // Immutable query history; query_plan builds the ordering-constraint DAG.
+    // Immutable query history shared by branches; query_plan builds an ordered pipeline.
     std::shared_ptr<const QueryNode> plan_;
     friend DataFrame read_csv(const std::string& file);
 };

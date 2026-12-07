@@ -19,10 +19,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $profileFiles = @(
     "CMakeFiles\fstframe.dir\src\dataframe.cpp.gcda",
     "CMakeFiles\fstframe.dir\src\read_csv.cpp.gcda",
-    "CMakeFiles\fstframe.dir\src\task_graph.cpp.gcda",
+    "CMakeFiles\fstframe.dir\src\task_scheduler.cpp.gcda",
     "CMakeFiles\read_csv_test.dir\tests\read_csv_test.cpp.gcda",
     "CMakeFiles\dataframe_test.dir\tests\dataframe_test.cpp.gcda",
-    "CMakeFiles\task_graph_test.dir\tests\task_graph_test.cpp.gcda"
+    "CMakeFiles\task_scheduler_test.dir\tests\task_scheduler_test.cpp.gcda"
 )
 foreach ($profileFile in $profileFiles) {
     $profilePath = Join-Path $buildDir $profileFile
@@ -31,7 +31,7 @@ foreach ($profileFile in $profileFiles) {
     }
 }
 
-cmake --build $buildDir --target read_csv_test dataframe_test task_graph_test
+cmake --build $buildDir --target read_csv_test dataframe_test task_scheduler_test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 ctest --test-dir $buildDir --output-on-failure

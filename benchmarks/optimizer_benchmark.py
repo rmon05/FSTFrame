@@ -83,6 +83,16 @@ def main():
             assert plan.execute().to_dict() == {"max_c1": [upper + 1]}
             print(f"1M-row filter/aggregate, {width + 1} matches: {median_ms(plan.execute):.4f} ms")
 
+        chained = (large.filter("c0", ">=", 0).limit(750_000)
+                   .filter("c1", ">=", 250_001).select(["c1", "c2"]))
+        assert chained.execute().to_dict() == {
+            "c1": list(range(250_001, 750_001)), "c2": list(range(250_002, 750_002))}
+        print(f"1M-row chained filters/limit, 500000 matches: {median_ms(chained.execute):.4f} ms")
+        sparse = (large.filter("c0", "==", 123_456).limit(990_000)
+                  .filter("c1", ">=", 1).select(["c1", "c2"]))
+        assert sparse.execute().to_dict() == {"c1": [123_457], "c2": [123_458]}
+        print(f"1M-row chained filters/limit, 1 match: {median_ms(sparse.execute):.4f} ms")
+
 
 if __name__ == "__main__":
     main()

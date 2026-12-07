@@ -15,9 +15,11 @@ public:
     explicit TaskScheduler(std::size_t workers = default_worker_count());
     ~TaskScheduler();
     std::size_t worker_count() const { return workers_; }
+    // Runs independent tasks and waits for all running tasks before returning or throwing.
+    void run(std::size_t count, std::function<void(std::size_t)> work);
 
 private:
-    friend class TaskGraph;
+    struct Batch;
     void submit(std::function<void()> work);
     void stop();
     const std::size_t workers_;
@@ -26,21 +28,4 @@ private:
     std::queue<std::function<void()>> queue_;
     bool stopping_ = false;
     std::vector<std::thread> threads_;
-};
-
-class TaskGraph {
-public:
-    using Id = std::size_t;
-    Id add(std::function<void()> work, const std::vector<Id>& dependencies = {});
-    // Consumes the graph; waits for running tasks before propagating any error.
-    void run(TaskScheduler& scheduler);
-
-private:
-    struct Node {
-        std::function<void()> work;
-        std::vector<Id> successors;
-        std::size_t dependencies;
-    };
-    struct RunState;
-    std::vector<Node> nodes_;
 };

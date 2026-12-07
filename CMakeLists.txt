@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
-add_library(fstframe src/dataframe.cpp src/read_csv.cpp src/task_graph.cpp)
+add_library(fstframe src/dataframe.cpp src/read_csv.cpp src/task_scheduler.cpp)
 target_include_directories(fstframe PUBLIC src)
 target_link_libraries(fstframe PUBLIC Threads::Threads)
 
@@ -63,12 +63,12 @@ if(BUILD_TESTING)
     add_executable(dataframe_test tests/dataframe_test.cpp)
     target_link_libraries(dataframe_test PRIVATE fstframe GTest::gtest_main)
 
-    add_executable(task_graph_test tests/task_graph_test.cpp)
-    target_link_libraries(task_graph_test PRIVATE fstframe GTest::gtest_main)
+    add_executable(task_scheduler_test tests/task_scheduler_test.cpp)
+    target_link_libraries(task_scheduler_test PRIVATE fstframe GTest::gtest_main)
 
     gtest_discover_tests(read_csv_test)
     gtest_discover_tests(dataframe_test)
-    gtest_discover_tests(task_graph_test)
+    gtest_discover_tests(task_scheduler_test)
 
     if(FSTFRAME_ENABLE_COVERAGE)
         # Instrument test translation units so inline code is included in coverage reports.
@@ -76,7 +76,7 @@ if(BUILD_TESTING)
         target_compile_definitions(fstframe PRIVATE FSTFRAME_FORCE_FLOAT_STREAM_PARSER)
         target_compile_options(read_csv_test PRIVATE --coverage -O0 -g)
         target_compile_options(dataframe_test PRIVATE --coverage -O0 -g)
-        target_compile_options(task_graph_test PRIVATE --coverage -O0 -g)
+        target_compile_options(task_scheduler_test PRIVATE --coverage -O0 -g)
     endif()
 
 endif()
